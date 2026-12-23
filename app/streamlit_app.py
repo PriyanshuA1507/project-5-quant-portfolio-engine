@@ -121,6 +121,14 @@ def load_market_dataset(
     return stock_prices, benchmark, fundamentals, status_df
 
 
+def _safe_style_table(df: pd.DataFrame, formatters: dict[str, str]):
+    cleaned = df.copy()
+    for col in formatters:
+        if col in cleaned.columns:
+            cleaned[col] = pd.to_numeric(cleaned[col], errors="coerce")
+    return cleaned.style.format(formatters, na_rep="N/A")
+
+
 def _format_pct(value: float | None, signed: bool = False) -> str:
     if value is None or pd.isna(value):
         return "N/A"
@@ -365,13 +373,16 @@ def _render_backtest_tab(
     eq_fig = go.Figure()
     for key, res in results.items():
         is_primary = key == primary_strategy
+        line_cfg: dict[str, object] = {"width": 3.2 if is_primary else 1.7}
+        if is_primary:
+            line_cfg["color"] = GROWW_MINT
         eq_fig.add_trace(
             go.Scatter(
                 x=res.net_equity_curve.index,
                 y=res.net_equity_curve * 100.0,
                 mode="lines",
                 name=f"{STRATEGY_LABELS.get(key, key)} (Net)",
-                line={"width": 3.2 if is_primary else 1.7, "color": GROWW_MINT if is_primary else None},
+                line=line_cfg,
             )
         )
     eq_fig.add_trace(
@@ -401,7 +412,7 @@ def _render_backtest_tab(
         height=470,
         show_range_selector=True,
     )
-    st.plotly_chart(eq_fig, width="stretch")
+    st.plotly_chart(eq_fig, width="stretch", theme=None)
 
     left_col, right_col = st.columns(2)
     with left_col:
@@ -435,7 +446,7 @@ def _render_backtest_tab(
             yaxis_title="Drawdown (%)",
             height=360,
         )
-        st.plotly_chart(dd_fig, width="stretch")
+        st.plotly_chart(dd_fig, width="stretch", theme=None)
 
     with right_col:
         annual_strat = (1.0 + primary.net_returns).groupby(primary.net_returns.index.year).prod() - 1.0
@@ -464,7 +475,7 @@ def _render_backtest_tab(
             yaxis_title="Annual Return (%)",
             height=360,
         )
-        st.plotly_chart(cal_fig, width="stretch")
+        st.plotly_chart(cal_fig, width="stretch", theme=None)
 
     monthly_matrix = compute_monthly_return_matrix(primary.net_returns)
     if not monthly_matrix.empty:
@@ -488,7 +499,7 @@ def _render_backtest_tab(
             height=340,
         )
         heat_fig.update_layout(hovermode="closest")
-        st.plotly_chart(heat_fig, width="stretch")
+        st.plotly_chart(heat_fig, width="stretch", theme=None)
 
     if float(primary.equity_exposure_series.min()) < 0.999:
         exp_fig = go.Figure()
@@ -510,7 +521,7 @@ def _render_backtest_tab(
             height=290,
         )
         exp_fig.update_yaxes(range=[0, 105])
-        st.plotly_chart(exp_fig, width="stretch")
+        st.plotly_chart(exp_fig, width="stretch", theme=None)
 
     render_section_header(
         "Complete Strategy Scorecard",
@@ -518,7 +529,8 @@ def _render_backtest_tab(
     )
     summary_df = _build_strategy_summary_table(results, primary.benchmark_summary)
     st.dataframe(
-        summary_df.style.format(
+        _safe_style_table(
+            summary_df,
             {
                 "Net CAGR": "{:.2%}",
                 "Gross CAGR": "{:.2%}",
@@ -532,7 +544,6 @@ def _render_backtest_tab(
                 "Info Ratio": "{:.2f}",
                 "Ann. Turnover": "{:.1%}",
             },
-            na_rep="N/A",
         ),
         width="stretch",
         hide_index=True,
@@ -580,7 +591,8 @@ def _render_backtest_tab(
         snap_df.index = [t.replace(".NS", "") for t in snap_df.index]
         snap_df = snap_df.sort_values("active_weight", ascending=False)
         st.dataframe(
-            snap_df.style.format(
+            _safe_style_table(
+                snap_df,
                 {
                     "momentum": "{:+.2f}",
                     "low_volatility": "{:+.2f}",
@@ -589,7 +601,6 @@ def _render_backtest_tab(
                     "composite_score": "{:+.2f}",
                     "active_weight": "{:.2%}",
                 },
-                na_rep="N/A",
             ),
             width="stretch",
         )
@@ -688,7 +699,7 @@ def _render_optimizer_tab(
         height=470,
     )
     ef_fig.update_layout(hovermode="closest")
-    st.plotly_chart(ef_fig, width="stretch")
+    st.plotly_chart(ef_fig, width="stretch", theme=None)
 
     portfolios = {
         "Maximum Sharpe": ef.max_sharpe,
@@ -749,7 +760,7 @@ def _render_optimizer_tab(
             height=380,
         )
         w_fig.update_layout(hovermode="closest")
-        st.plotly_chart(w_fig, width="stretch")
+        st.plotly_chart(w_fig, width="stretch", theme=None)
 
     with s_col:
         sector_series = pd.Series({t: SECTOR_MAP.get(t, "Other") for t in chosen.weights.index})
@@ -765,9 +776,9 @@ def _render_optimizer_tab(
             s_fig,
             title=f"{selected_name} — Sector Exposure Mix (%)",
             height=380,
+            is_cartesian=False,
         )
-        s_fig.update_layout(hovermode="closest")
-        st.plotly_chart(s_fig, width="stretch")
+        st.plotly_chart(s_fig, width="stretch", theme=None)
 
     rc_pct = (chosen.risk_contributions / max(chosen.risk_contributions.sum(), 1e-12)) * 100.0
     compare_rc = pd.DataFrame(
@@ -796,7 +807,7 @@ def _render_optimizer_tab(
         yaxis_title="Share of Total (%)",
         height=350,
     )
-    st.plotly_chart(rc_fig, width="stretch")
+    st.plotly_chart(rc_fig, width="stretch", theme=None)
 
     st.download_button(
         label=f"Export {selected_name} Weights & Risk Contributions (CSV)",
@@ -851,11 +862,12 @@ def _render_optimizer_tab(
         height=390,
         show_range_selector=True,
     )
-    st.plotly_chart(wf_fig, width="stretch")
+    st.plotly_chart(wf_fig, width="stretch", theme=None)
 
     wf_table = _build_strategy_summary_table(wf_results, wf_results["equal_weight"].benchmark_summary)
     st.dataframe(
-        wf_table.style.format(
+        _safe_style_table(
+            wf_table,
             {
                 "Net CAGR": "{:.2%}",
                 "Gross CAGR": "{:.2%}",
@@ -869,7 +881,6 @@ def _render_optimizer_tab(
                 "Info Ratio": "{:.2f}",
                 "Ann. Turnover": "{:.1%}",
             },
-            na_rep="N/A",
         ),
         width="stretch",
         hide_index=True,
@@ -1048,7 +1059,7 @@ def _render_black_litterman_tab(
             yaxis_title="Expected Return (%)",
             height=410,
         )
-        st.plotly_chart(ret_fig, width="stretch")
+        st.plotly_chart(ret_fig, width="stretch", theme=None)
 
     with c_right:
         tilts = bl_res.active_tilts.sort_values(ascending=True)
@@ -1069,7 +1080,7 @@ def _render_black_litterman_tab(
             height=410,
         )
         tilt_fig.update_layout(hovermode="closest")
-        st.plotly_chart(tilt_fig, width="stretch")
+        st.plotly_chart(tilt_fig, width="stretch", theme=None)
 
     render_section_header(
         "Black-Litterman Posterior Allocation Table",
@@ -1214,7 +1225,7 @@ def _render_hrp_rmt_tab(
                 yaxis_title="Eigenvalue",
                 height=360,
             )
-            st.plotly_chart(eig_fig, width="stretch")
+            st.plotly_chart(eig_fig, width="stretch", theme=None)
 
             grid = np.linspace(max(rmt.lambda_minus * 0.8, 0.01), max(rmt.lambda_plus * 1.4, 2.0), 250)
             mp_pdf = marchenko_pastur_pdf(grid, rmt.aspect_ratio_q)
@@ -1245,7 +1256,7 @@ def _render_hrp_rmt_tab(
                 yaxis_title="Density",
                 height=310,
             )
-            st.plotly_chart(mp_fig, width="stretch")
+            st.plotly_chart(mp_fig, width="stretch", theme=None)
 
     with right_col:
         qd = hrp_res.quasi_diagonal_correlation
@@ -1264,7 +1275,7 @@ def _render_hrp_rmt_tab(
             height=685,
         )
         qd_fig.update_layout(hovermode="closest")
-        st.plotly_chart(qd_fig, width="stretch")
+        st.plotly_chart(qd_fig, width="stretch", theme=None)
 
     comp_df = pd.DataFrame(
         {
@@ -1290,7 +1301,7 @@ def _render_hrp_rmt_tab(
         yaxis_title="Portfolio Weight (%)",
         height=380,
     )
-    st.plotly_chart(comp_fig, width="stretch")
+    st.plotly_chart(comp_fig, width="stretch", theme=None)
 
     st.download_button(
         label="Export HRP Allocation Comparison (CSV)",
@@ -1488,7 +1499,7 @@ def _render_risk_tab(
         height=420,
     )
     hist_fig.update_layout(barmode="overlay", hovermode="closest")
-    st.plotly_chart(hist_fig, width="stretch")
+    st.plotly_chart(hist_fig, width="stretch", theme=None)
 
     bench_ret = benchmark_prices.pct_change(fill_method=None).dropna() if not benchmark_prices.empty else None
     stress_results = compute_historical_stress_tests(port_returns, benchmark_returns=bench_ret)
@@ -1512,14 +1523,14 @@ def _render_risk_tab(
             ]
         )
         st.dataframe(
-            stress_df.style.format(
+            _safe_style_table(
+                stress_df,
                 {
                     "Portfolio Return": "{:+.2%}",
                     "Nifty 50 Return": "{:+.2%}",
                     "Relative Edge": "{:+.2%}",
                     "Intra-Crisis Max DD": "{:.2%}",
                 },
-                na_rep="N/A",
             ),
             width="stretch",
             hide_index=True,
@@ -1546,7 +1557,7 @@ def _render_risk_tab(
             yaxis_title="Cumulative Return (%)",
             height=350,
         )
-        st.plotly_chart(stress_fig, width="stretch")
+        st.plotly_chart(stress_fig, width="stretch", theme=None)
 
     c_left, c_right = st.columns(2)
     with c_left:
@@ -1570,7 +1581,7 @@ def _render_risk_tab(
                 yaxis_title="Beta",
                 height=340,
             )
-            st.plotly_chart(beta_fig, width="stretch")
+            st.plotly_chart(beta_fig, width="stretch", theme=None)
 
     with c_right:
         r_vol = compute_rolling_volatility(port_returns, window=63)
@@ -1602,7 +1613,7 @@ def _render_risk_tab(
             yaxis_title="Volatility (%)",
             height=340,
         )
-        st.plotly_chart(vol_fig, width="stretch")
+        st.plotly_chart(vol_fig, width="stretch", theme=None)
 
     corr_matrix = asset_returns.corr()
     short_names = [c.replace(".NS", "") for c in corr_matrix.columns]
@@ -1620,7 +1631,7 @@ def _render_risk_tab(
         height=520,
     )
     corr_fig.update_layout(hovermode="closest")
-    st.plotly_chart(corr_fig, width="stretch")
+    st.plotly_chart(corr_fig, width="stretch", theme=None)
 
 
 def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
@@ -1645,7 +1656,8 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
         "Sorted by Hurst Exponent (H > 0.55 indicates persistent multi-month trend behavior; H < 0.45 indicates mean reversion).",
     )
     st.dataframe(
-        summary_df.style.format(
+        _safe_style_table(
+            summary_df,
             {
                 "Latest Price": "₹{:,.2f}",
                 "1Y Return": "{:+.2%}",
@@ -1661,7 +1673,6 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
                 "Excess Kurtosis": "{:.2f}",
                 "Stress Prob": "{:.1%}",
             },
-            na_rep="N/A",
         ),
         width="stretch",
         hide_index=True,
@@ -1801,9 +1812,21 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
             band_start = dt
         elif not bool(is_high) and in_stress:
             in_stress = False
-            price_fig.add_vrect(x0=band_start, x1=dt, fillcolor=GROWW_CORAL, opacity=0.14, line_width=0)
+            price_fig.add_vrect(
+                x0=pd.Timestamp(band_start).strftime("%Y-%m-%d"),
+                x1=pd.Timestamp(dt).strftime("%Y-%m-%d"),
+                fillcolor=GROWW_CORAL,
+                opacity=0.14,
+                line_width=0,
+            )
     if in_stress and band_start is not None:
-        price_fig.add_vrect(x0=band_start, x1=stress_mask.index[-1], fillcolor=GROWW_CORAL, opacity=0.14, line_width=0)
+        price_fig.add_vrect(
+            x0=pd.Timestamp(band_start).strftime("%Y-%m-%d"),
+            x1=pd.Timestamp(stress_mask.index[-1]).strftime("%Y-%m-%d"),
+            fillcolor=GROWW_CORAL,
+            opacity=0.14,
+            line_width=0,
+        )
 
     apply_groww_plotly_theme(
         price_fig,
@@ -1813,7 +1836,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
         height=460,
         show_range_selector=True,
     )
-    st.plotly_chart(price_fig, width="stretch")
+    st.plotly_chart(price_fig, width="stretch", theme=None)
 
     g_col, f_col = st.columns(2)
     with g_col:
@@ -1843,7 +1866,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
             height=350,
             show_range_selector=True,
         )
-        st.plotly_chart(garch_fig, width="stretch")
+        st.plotly_chart(garch_fig, width="stretch", theme=None)
 
     with f_col:
         fcast_fig = go.Figure()
@@ -1869,7 +1892,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
             yaxis_title="Forecast Volatility (%)",
             height=350,
         )
-        st.plotly_chart(fcast_fig, width="stretch")
+        st.plotly_chart(fcast_fig, width="stretch", theme=None)
 
     d_col, r_col = st.columns(2)
     with d_col:
@@ -1893,7 +1916,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
             yaxis_title="Instantaneous Drift (%)",
             height=340,
         )
-        st.plotly_chart(drift_fig, width="stretch")
+        st.plotly_chart(drift_fig, width="stretch", theme=None)
 
     with r_col:
         log_lags = np.log(prof.hurst.lags)
@@ -1936,7 +1959,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
             height=340,
         )
         hurst_fig.update_layout(hovermode="closest")
-        st.plotly_chart(hurst_fig, width="stretch")
+        st.plotly_chart(hurst_fig, width="stretch", theme=None)
 
     stats_df = pd.DataFrame(
         [
@@ -1982,6 +2005,9 @@ def _render_factor_ic_tab(
         horizontal=True,
         index=1,
     )
+    if stock_prices.shape[0] <= 252 + int(fwd_horizon) + 2:
+        st.info("Widen the historical window in the sidebar to compute forward Rank IC.")
+        return
     ic_report = compute_factor_ic_report(
         prices=stock_prices,
         fundamentals=fundamentals if not fundamentals.empty else None,
@@ -1990,14 +2016,14 @@ def _render_factor_ic_tab(
         lookback_days=252,
     )
     st.dataframe(
-        ic_report.summary.style.format(
+        _safe_style_table(
+            ic_report.summary,
             {
                 "Mean Rank IC": "{:+.3f}",
                 "IC Std": "{:.3f}",
                 "ICIR": "{:+.2f}",
                 "Positive IC %": "{:.1%}",
             },
-            na_rep="N/A",
         ),
         width="stretch",
         hide_index=True,
@@ -2020,20 +2046,23 @@ def _render_factor_ic_tab(
             yaxis_title="ICIR (Mean IC / Std IC)",
             height=380,
         )
-        st.plotly_chart(ic_bar, width="stretch")
+        st.plotly_chart(ic_bar, width="stretch", theme=None)
 
     with c_right:
         if not ic_report.ic_timeseries.empty:
             cum_ic = ic_report.ic_timeseries.fillna(0.0).cumsum()
             cum_fig = go.Figure()
             for col in cum_ic.columns:
+                c_line: dict[str, object] = {"width": 3.0 if col == "composite" else 1.8}
+                if col == "composite":
+                    c_line["color"] = GROWW_MINT
                 cum_fig.add_trace(
                     go.Scatter(
                         x=cum_ic.index,
                         y=cum_ic[col],
                         mode="lines",
                         name=col.replace("_", " ").title(),
-                        line={"width": 3.0 if col == "composite" else 1.8, "color": GROWW_MINT if col == "composite" else None},
+                        line=c_line,
                     )
                 )
             apply_groww_plotly_theme(
@@ -2043,7 +2072,7 @@ def _render_factor_ic_tab(
                 yaxis_title="Cumulative Spearman IC",
                 height=380,
             )
-            st.plotly_chart(cum_fig, width="stretch")
+            st.plotly_chart(cum_fig, width="stretch", theme=None)
 
 
 def _render_audit_tab(
@@ -2183,11 +2212,14 @@ def main() -> None:
                 format_func=lambda x: "Quarterly" if x == "Q" else "Monthly",
                 horizontal=True,
             )
+            max_top_n = min(20, max(2, len(selected_tickers)))
+            min_top_n = min(5, max_top_n - 1)
+            default_top_n = max(min_top_n, min(10, max_top_n))
             top_n = st.slider(
                 "Top-N Factor Holdings",
-                min_value=5,
-                max_value=min(20, max(5, len(selected_tickers))),
-                value=min(10, max(5, len(selected_tickers))),
+                min_value=min_top_n,
+                max_value=max_top_n,
+                value=default_top_n,
             )
             weighting_method = st.selectbox(
                 "Holding Weight Scheme",
@@ -2221,15 +2253,29 @@ def main() -> None:
         cached_universe_stochastics.clear()
 
     with st.spinner("Loading NSE OHLCV prices and lagged fundamentals from SQLite cache..."):
-        stock_prices, benchmark_prices, fundamentals, status_df = load_market_dataset(
-            tickers=tuple(selected_tickers),
-            start_date=start_date,
-            end_date=end_date,
-            force_refresh=refresh_clicked,
-        )
+        try:
+            stock_prices, benchmark_prices, fundamentals, status_df = load_market_dataset(
+                tickers=tuple(selected_tickers),
+                start_date=start_date,
+                end_date=end_date,
+                force_refresh=refresh_clicked,
+            )
+        except Exception as exc:
+            st.error(f"Could not fetch live NSE market data ({exc}). Falling back to locally cached prices.")
+            cache = MarketDataCache(db_path=DB_PATH)
+            cached_all = cache.load_cached_close_prices([*selected_tickers, BENCHMARK_TICKER], start_date, end_date)
+            benchmark_prices = cached_all[BENCHMARK_TICKER].dropna() if BENCHMARK_TICKER in cached_all.columns else pd.Series(dtype=float)
+            valid_cols = [t for t in selected_tickers if t in cached_all.columns]
+            stock_prices = cached_all[valid_cols].dropna(how="all") if valid_cols else pd.DataFrame()
+            fundamentals = cache.load_cached_fundamentals(valid_cols)
+            status_df = cache.cache_status()
 
-    if stock_prices.empty or stock_prices.shape[0] < 270:
-        st.error("Insufficient price history retrieved. Check network access or widen the date window.")
+    missing_tickers = [t for t in selected_tickers if t not in stock_prices.columns]
+    if missing_tickers:
+        st.warning(f"Skipped unavailable tickers: {', '.join(missing_tickers)}")
+
+    if stock_prices.empty or stock_prices.shape[1] < 5 or stock_prices.shape[0] < 270:
+        st.error("Need at least 5 valid NSE tickers with 270+ trading days. Check ticker symbols or widen the historical window.")
         return
 
     cost_model = IndianTransactionCostModel(
