@@ -54,6 +54,7 @@ from src.black_litterman import (
 from src.data_loader import (
     BENCHMARK_TICKER,
     DEFAULT_NSE_UNIVERSE,
+    MULTI_ASSET_ETFS,
     SECTOR_MAP,
     SURVIVORSHIP_BIAS_NOTICE,
     MarketDataCache,
@@ -62,8 +63,24 @@ from src.data_loader import (
     normalize_ticker,
 )
 from src.factor_engine import FactorWeights, compute_factor_ic_report
+from src.factor_regression import (
+    build_long_short_factor_returns,
+    compute_fractional_kelly_allocation,
+    run_multifactor_style_regression,
+)
 from src.hrp_allocator import compute_hrp_allocation, marchenko_pastur_pdf
 from src.optimizer import OptimizationConstraints, compute_efficient_frontier
+from src.options_hedging import (
+    compute_option_chain_surface,
+    simulate_options_hedge_overlay,
+)
+from src.pairs_trading import backtest_kalman_pair, scan_cointegrated_pairs
+from src.pdf_report import generate_fund_factsheet_pdf
+from src.rebalancer import (
+    HoldingPosition,
+    compute_tax_aware_rebalance_plan,
+    optimize_turnover_penalized_portfolio,
+)
 from src.risk_analytics import (
     compute_diversification_metrics,
     compute_drawdown_metrics,
@@ -96,6 +113,26 @@ STRATEGY_LABELS: dict[str, str] = {
 @st.cache_data(ttl=3600, show_spinner=False)
 def cached_universe_stochastics(stock_prices: pd.DataFrame):
     return analyze_universe_stochastics(stock_prices)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_cointegrated_pairs(stock_prices: pd.DataFrame):
+    return scan_cointegrated_pairs(stock_prices, same_sector_only=True)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_factor_returns(
+    stock_prices: pd.DataFrame,
+    benchmark_prices: pd.Series,
+    fundamentals: pd.DataFrame,
+    risk_free_rate: float,
+) -> pd.DataFrame:
+    return build_long_short_factor_returns(
+        prices=stock_prices,
+        benchmark_prices=benchmark_prices,
+        fundamentals=fundamentals if not fundamentals.empty else None,
+        risk_free_rate=risk_free_rate,
+    )
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -306,6 +343,165 @@ def _build_market_pulse_cards(
             }
         )
     return pulse
+
+
+def _render_overview_tab(
+    stock_prices: pd.DataFrame,
+    benchmark_prices: pd.Series,
+    strategy_results: dict,
+    primary_strategy: str,
+    risk_free_rate: float,
+) -> None:
+    primary = strategy_results[primary_strategy]
+    strat_name = STRATEGY_LABELS.get(primary_strategy, primary_strategy)
+    ns = primary.net_summary
+    bs = primary.benchmark_summary
+
+    asset_returns = stock_prices.pct_change(fill_method=None).dropna(how="any")
+    latest_w = primary.weights_history.iloc[-1].reindex(asset_returns.columns).fillna(0.0)
+    mc_g = compute_monte_carlo_var_cvar(asset_returns, latest_w, horizon_days=1, n_simulations=5000, seed=42, distribution="gaussian")
+    mc_t = compute_monte_carlo_var_cvar(asset_returns, latest_w, horizon_days=1, n_simulations=5000, seed=42, distribution="student_t", degrees_of_freedom=5.0)
+    bhb = compute_brinson_attribution(stock_prices, latest_w, lookback_days=252)
+    hac = (
+        compute_newey_west_alpha_test(primary.net_returns, primary.benchmark_returns, risk_free_rate=risk_free_rate)
+        if primary.benchmark_returns is not None
+        else None
+    )
+
+    outperf_text = (
+        f"outperforming Nifty 50 ({bs.cagr:.2%}) by {ns.cagr - bs.cagr:+.2%}/yr"
+        if bs is not None
+        else ""
+    )
+    hac_note = (
+        f" Newey-West HAC CAPM Alpha is {hac.annualized_alpha:+.2%}/yr (t = {hac.hac_t_stat:+.2f}, p = {hac.p_value:.4f})."
+        if hac is not None
+        else ""
+    )
+    render_insight_callout(
+        title=f"30-Second Executive Summary — {strat_name}",
+        body=(
+            f"Over {len(primary.net_returns):,} active NSE trading days, {strat_name} compounded at {ns.cagr:.2%} net of Indian delivery taxes & slippage "
+            f"({outperf_text}), achieving a {ns.sharpe_ratio:.2f} Sharpe Ratio and {ns.max_drawdown:.2%} max drawdown.{hac_note}"
+        ),
+        tone="mint",
+    )
+
+    render_kpi_grid(
+        [
+            KPICardData(
+                label="Net Strategy CAGR",
+                value=_format_pct(ns.cagr),
+                delta=f"vs Nifty {_format_pct(bs.cagr)}" if bs is not None else "",
+                delta_tone="pos" if (bs is None or ns.cagr >= bs.cagr) else "neg",
+                subtitle="Compounded annual return after Indian statutory taxes & slippage.",
+            ),
+            KPICardData(
+                label="Risk-Adjusted Sharpe",
+                value=_format_num(ns.sharpe_ratio),
+                delta=f"Sortino {_format_num(ns.sortino_ratio)}",
+                delta_tone="pos" if ns.sharpe_ratio >= 0.65 else "neutral",
+                subtitle="Return per unit of risk above India's risk-free rate.",
+            ),
+            KPICardData(
+                label="Student-t 99% 1D CVaR",
+                value=_format_pct(mc_t.cvar_99),
+                delta=f"Gauss {_format_pct(mc_g.cvar_99)}",
+                delta_tone="neg",
+                subtitle="Fat-tail expected loss in a 1-in-100 market crash day.",
+            ),
+            KPICardData(
+                label="Newey-West HAC Alpha",
+                value=_format_pct(hac.annualized_alpha, signed=True) if hac is not None else "N/A",
+                delta=f"t = {hac.hac_t_stat:+.2f}" if hac is not None else "",
+                delta_tone="pos" if (hac is not None and hac.is_significant_95) else "neutral",
+                subtitle="Heteroskedasticity & autocorrelation robust CAPM alpha.",
+            ),
+        ]
+    )
+
+    ov_left, ov_right = st.columns([1.45, 1.0])
+    with ov_left:
+        ov_fig = go.Figure()
+        ov_fig.add_trace(
+            go.Scatter(
+                x=primary.net_equity_curve.index,
+                y=primary.net_equity_curve * 100.0,
+                mode="lines",
+                fill="tozeroy",
+                fillcolor="rgba(0, 208, 156, 0.10)",
+                name=f"{strat_name} (Net)",
+                line={"color": GROWW_MINT, "width": 2.8},
+            )
+        )
+        if primary.benchmark_equity_curve is not None:
+            ov_fig.add_trace(
+                go.Scatter(
+                    x=primary.benchmark_equity_curve.index,
+                    y=primary.benchmark_equity_curve * 100.0,
+                    mode="lines",
+                    name="Nifty 50 (^NSEI)",
+                    line={"color": GROWW_AMBER, "width": 2.2, "dash": "dash"},
+                )
+            )
+        apply_groww_plotly_theme(
+            ov_fig,
+            title=f"Growth of ₹100 — {strat_name} vs. Nifty 50",
+            xaxis_title="Date",
+            yaxis_title="Portfolio Value (₹)",
+            height=380,
+            show_range_selector=True,
+        )
+        st.plotly_chart(ov_fig, width="stretch", theme=None)
+
+    with ov_right:
+        active_w = latest_w[latest_w > 1e-4].sort_values(ascending=True)
+        hold_fig = go.Figure(
+            go.Bar(
+                x=active_w.values * 100.0,
+                y=[t.replace(".NS", "") for t in active_w.index],
+                orientation="h",
+                marker_color=GROWW_INDIGO,
+            )
+        )
+        apply_groww_plotly_theme(
+            hold_fig,
+            title="Current Active Holdings (%)",
+            xaxis_title="Weight (%)",
+            height=380,
+        )
+        hold_fig.update_layout(hovermode="closest")
+        st.plotly_chart(hold_fig, width="stretch", theme=None)
+
+    render_section_header(
+        "Institutional Report Exports",
+        "Download a publication-grade 2-page AMC-style PDF Fund Fact Sheet or Markdown Tear Sheet for MBA interview folders and Placecomm verification.",
+    )
+    pdf_bytes = generate_fund_factsheet_pdf(
+        strategy_name=strat_name,
+        backtest_result=primary,
+        mc_gaussian=mc_g,
+        mc_student_t=mc_t,
+        brinson=bhb,
+        hac_alpha=hac,
+    )
+    summary_df = _build_strategy_summary_table(strategy_results, bs)
+    tearsheet_md = _build_markdown_tearsheet(strat_name, primary, summary_df)
+    exp1, exp2 = st.columns(2)
+    exp1.download_button(
+        label="Download 2-Page Institutional PDF Fact Sheet",
+        data=pdf_bytes,
+        file_name=f"nse_quantpulse_{primary_strategy}_factsheet.pdf",
+        mime="application/pdf",
+        width="stretch",
+    )
+    exp2.download_button(
+        label="Download Executive Tear Sheet (Markdown)",
+        data=tearsheet_md.encode("utf-8"),
+        file_name=f"nse_quantpulse_{primary_strategy}_tearsheet.md",
+        mime="text/markdown",
+        width="stretch",
+    )
 
 
 def _render_backtest_tab(
@@ -2316,6 +2512,118 @@ def _render_attribution_and_blotter_tab(
             mime="text/csv",
         )
 
+    render_section_header(
+        "Turnover-Penalized Rebalance Optimizer & Indian Capital Gains Tax Estimator",
+        "Enter your existing NSE holdings and new cash to compute BUY/SELL delta tickets, L1 turnover suppression, and Indian STCG (20%) vs. LTCG (12.5% above ₹1.25L exemption) tax drag.",
+    )
+    sample_tickers = list(stock_prices.columns[:5])
+    default_holdings_df = pd.DataFrame(
+        [
+            {
+                "Ticker": t,
+                "Current Qty": 80,
+                "Avg Buy Price (₹)": round(float(latest_prices[t]) * (0.78 if idx % 2 == 0 else 0.88), 2),
+                "Holding Days": 420 if idx % 2 == 0 else 180,
+            }
+            for idx, t in enumerate(sample_tickers)
+        ]
+    )
+    edited_holdings = st.data_editor(
+        default_holdings_df,
+        num_rows="dynamic",
+        width="stretch",
+        key="tax_rebalance_editor",
+    )
+    rb_c1, rb_c2 = st.columns(2)
+    cash_add = rb_c1.number_input("Additional Cash Infusion (₹)", min_value=0.0, max_value=50_000_000.0, value=200_000.0, step=25_000.0)
+    to_lambda = rb_c2.slider("L1 Turnover Penalty (λ) to Curb Micro-Churn", min_value=0.0, max_value=0.15, value=0.02, step=0.005)
+
+    holdings_list: list[HoldingPosition] = []
+    curr_w_map: dict[str, float] = {}
+    for row in edited_holdings.itertuples(index=False):
+        try:
+            t_sym = normalize_ticker(str(row[0]))
+            qty_val = int(row[1])
+            avg_p = float(row[2])
+            h_days = int(row[3])
+            if qty_val > 0 and t_sym in latest_prices.index:
+                holdings_list.append(HoldingPosition(ticker=t_sym, quantity=qty_val, avg_buy_price=avg_p, holding_days=h_days))
+                curr_w_map[t_sym] = qty_val * float(latest_prices[t_sym])
+        except Exception:
+            continue
+
+    curr_w_series = pd.Series(curr_w_map, dtype=float).reindex(stock_prices.columns).fillna(0.0)
+    if float(curr_w_series.sum()) > 0.0 and to_lambda > 0.0:
+        tp_res = optimize_turnover_penalized_portfolio(
+            returns=asset_returns,
+            current_weights=curr_w_series / float(curr_w_series.sum()),
+            turnover_penalty=float(to_lambda),
+            risk_free_rate=risk_free_rate,
+            max_weight=max(0.15, 1.0 / max(asset_returns.shape[1], 1) + 0.01),
+        )
+        rebal_target_w = tp_res.portfolio.weights
+    else:
+        rebal_target_w = chosen_weights
+
+    tax_plan = compute_tax_aware_rebalance_plan(
+        latest_prices=latest_prices,
+        current_holdings=holdings_list,
+        target_weights=rebal_target_w,
+        cash_infusion=float(cash_add),
+        cost_model=cost_model,
+    )
+    render_kpi_grid(
+        [
+            KPICardData(
+                label="Total Portfolio Value",
+                value=f"₹{tax_plan.total_portfolio_value:,.0f}",
+                delta=f"Turnover {tax_plan.one_way_turnover * 100.0:.1f}%",
+                delta_tone="neutral",
+                subtitle=f"Existing ₹{tax_plan.current_equity_value:,.0f} + Cash ₹{tax_plan.cash_infusion:,.0f}.",
+            ),
+            KPICardData(
+                label="Est. Indian Cap-Gains Tax",
+                value=f"₹{tax_plan.estimated_total_tax:,.0f}",
+                delta=f"STCG ₹{tax_plan.estimated_stcg_tax:,.0f} · LTCG ₹{tax_plan.estimated_ltcg_tax:,.0f}",
+                delta_tone="neg" if tax_plan.estimated_total_tax > 0.0 else "pos",
+                subtitle="Applies 20% STCG (<365d) and 12.5% LTCG above ₹1.25L exemption.",
+            ),
+            KPICardData(
+                label="Rebalance Tx Costs",
+                value=f"₹{tax_plan.estimated_transaction_costs:,.0f}",
+                delta=f"Buys ₹{tax_plan.total_buy_value:,.0f}",
+                delta_tone="neutral",
+                subtitle=f"Sells ₹{tax_plan.total_sell_value:,.0f} · Post-Rebalance Cash ₹{tax_plan.post_rebalance_cash:,.0f}.",
+            ),
+        ]
+    )
+    if not tax_plan.delta_orders.empty:
+        active_delta = tax_plan.delta_orders[tax_plan.delta_orders["Action"] != "HOLD"]
+        if not active_delta.empty:
+            st.dataframe(
+                _safe_style_table(
+                    active_delta,
+                    {
+                        "LTP (₹)": "₹{:,.2f}",
+                        "Current Qty": "{:,.0f}",
+                        "Target Qty": "{:,.0f}",
+                        "Delta Qty": "{:+,.0f}",
+                        "Trade Value (₹)": "₹{:+,.2f}",
+                        "Realized P&L (₹)": "₹{:+,.2f}",
+                        "Est. Fees (₹)": "₹{:,.2f}",
+                        "Target Weight": "{:.2%}",
+                    },
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+            st.download_button(
+                label="Export Tax-Aware Rebalance Delta Tickets (CSV)",
+                data=active_delta.to_csv(index=False).encode("utf-8"),
+                file_name="nse_tax_aware_rebalance_orders.csv",
+                mime="text/csv",
+            )
+
     render_glossary_expander(
         "Plain-English Guide — Brinson Attribution & Newey-West HAC Alpha",
         [
@@ -2324,6 +2632,410 @@ def _render_attribution_and_blotter_tab(
             ("Whole-Share ₹ Order Blotter", "Translates continuous optimizer weights into real executable integer NSE share quantities, showing exact residual cash and itemized Indian statutory transaction fees."),
         ],
     )
+
+
+def _render_pairs_and_options_tab(
+    stock_prices: pd.DataFrame,
+    benchmark_prices: pd.Series,
+    primary_backtest,
+    risk_free_rate: float,
+    cost_model: IndianTransactionCostModel,
+) -> None:
+    render_insight_callout(
+        title="Statistical Arbitrage & Derivatives Hedging Lab",
+        body=(
+            "Section 1 scans intra-sector NSE pairs using Engle-Granger / ADF cointegration and backtests a causal Kalman-Filter dynamic hedge ratio strategy. "
+            "Section 2 computes exact Black-Scholes-Merton Greeks and simulates Protective Put & Zero-Cost Collar crash protection over your equity strategy."
+        ),
+        tone="indigo",
+    )
+
+    render_section_header(
+        "1. Intra-Sector Cointegration Scanner & Kalman Pairs Trading",
+        "Tests whether two stocks in the same Indian sector share a stationary long-run equilibrium spread (ADF t-stat < -3.34 at 95% confidence).",
+    )
+    candidates = cached_cointegrated_pairs(stock_prices)
+    if candidates:
+        cand_df = pd.DataFrame(
+            [
+                {
+                    "Stock Y": c.ticker_y.replace(".NS", ""),
+                    "Stock X": c.ticker_x.replace(".NS", ""),
+                    "Sector": c.sector,
+                    "Correlation": c.correlation,
+                    "OLS Hedge β": c.ols_hedge_ratio,
+                    "ADF t-Stat": c.adf_statistic,
+                    "Approx p-Val": c.approx_p_value,
+                    "Cointegrated (95%)": "Yes" if c.is_cointegrated_5pct else "No",
+                    "Half-Life (Days)": c.spread_half_life_days,
+                    "Current Z": c.current_zscore,
+                }
+                for c in candidates[:12]
+            ]
+        )
+        st.dataframe(
+            _safe_style_table(
+                cand_df,
+                {
+                    "Correlation": "{:.2f}",
+                    "OLS Hedge β": "{:.2f}",
+                    "ADF t-Stat": "{:.2f}",
+                    "Approx p-Val": "{:.3f}",
+                    "Half-Life (Days)": "{:.1f}",
+                    "Current Z": "{:+.2f}",
+                },
+            ),
+            width="stretch",
+            hide_index=True,
+        )
+
+        p1, p2, p3 = st.columns([1.6, 1.0, 1.0])
+        pair_labels = [f"{c.ticker_y.replace('.NS', '')} / {c.ticker_x.replace('.NS', '')} ({c.sector} · ADF {c.adf_statistic:.2f})" for c in candidates[:12]]
+        selected_idx = p1.selectbox("Select Pair to Backtest with Kalman Filter", options=list(range(len(pair_labels))), format_func=lambda i: pair_labels[i])
+        entry_z = p2.slider("Entry Z-Score Threshold", min_value=1.2, max_value=3.0, value=2.0, step=0.1)
+        exit_z = p3.slider("Exit Z-Score Threshold", min_value=0.1, max_value=1.2, value=0.5, step=0.1)
+
+        chosen_pair = candidates[selected_idx]
+        pair_bt = backtest_kalman_pair(
+            price_y=stock_prices[chosen_pair.ticker_y],
+            price_x=stock_prices[chosen_pair.ticker_x],
+            ticker_y=chosen_pair.ticker_y,
+            ticker_x=chosen_pair.ticker_x,
+            entry_z=float(entry_z),
+            exit_z=float(exit_z),
+            risk_free_rate=risk_free_rate,
+            cost_model=cost_model,
+        )
+
+        render_kpi_grid(
+            [
+                KPICardData(
+                    label="Market-Neutral CAGR",
+                    value=_format_pct(pair_bt.summary.cagr, signed=True),
+                    delta=f"{pair_bt.n_trades} Trades",
+                    delta_tone="pos" if pair_bt.summary.cagr >= 0.0 else "neg",
+                    subtitle="Net of Indian transaction costs using strictly lagged z-scores.",
+                ),
+                KPICardData(
+                    label="Pair Volatility & Max DD",
+                    value=_format_pct(pair_bt.summary.annualized_volatility),
+                    delta=f"DD {_format_pct(pair_bt.summary.max_drawdown)}",
+                    delta_tone="neutral",
+                    subtitle="Dollar-neutral long/short spread volatility.",
+                ),
+                KPICardData(
+                    label="Latest Kalman Hedge β",
+                    value=_format_num(float(pair_bt.hedge_ratio_series.iloc[-1])),
+                    delta=f"Z {float(pair_bt.zscore_series.iloc[-1]):+.2f}",
+                    delta_tone="neutral",
+                    subtitle="Adaptive Kalman hedge ratio tracking structural drift.",
+                ),
+            ]
+        )
+
+        pl, pr = st.columns(2)
+        with pl:
+            z_fig = go.Figure()
+            z_fig.add_trace(
+                go.Scatter(
+                    x=pair_bt.zscore_series.index,
+                    y=pair_bt.zscore_series.values,
+                    mode="lines",
+                    name="Kalman Spread Z-Score",
+                    line={"color": GROWW_SKY, "width": 1.8},
+                )
+            )
+            z_fig.add_hline(y=float(entry_z), line_dash="dash", line_color=GROWW_CORAL)
+            z_fig.add_hline(y=-float(entry_z), line_dash="dash", line_color=GROWW_MINT)
+            z_fig.add_hline(y=0.0, line_dash="dot", line_color="#64748B")
+            apply_groww_plotly_theme(
+                z_fig,
+                title=f"Spread Z-Score — {chosen_pair.ticker_y.replace('.NS', '')} vs {chosen_pair.ticker_x.replace('.NS', '')}",
+                xaxis_title="Date",
+                yaxis_title="Z-Score (σ)",
+                height=340,
+            )
+            st.plotly_chart(z_fig, width="stretch", theme=None)
+
+        with pr:
+            peq_fig = go.Figure()
+            peq_fig.add_trace(
+                go.Scatter(
+                    x=pair_bt.equity_curve.index,
+                    y=pair_bt.equity_curve.values * 100.0,
+                    mode="lines",
+                    name="Kalman Pairs Equity (₹100)",
+                    line={"color": GROWW_MINT, "width": 2.4},
+                )
+            )
+            apply_groww_plotly_theme(
+                peq_fig,
+                title="Market-Neutral Pairs Wealth Curve (Net)",
+                xaxis_title="Date",
+                yaxis_title="Indexed Value (₹)",
+                height=340,
+            )
+            st.plotly_chart(peq_fig, width="stretch", theme=None)
+    else:
+        st.info("Select at least two stocks from the same NSE sector to run intra-sector cointegration scanning.")
+
+    st.divider()
+    render_section_header(
+        "2. Black-Scholes-Merton Greeks & Portfolio Options Tail-Hedge Overlay",
+        "Simulates rolling monthly OTM Protective Puts and Zero-Cost Collars (long OTM put funded by selling an OTM call) using trailing volatility.",
+    )
+    o1, o2 = st.columns(2)
+    put_otm = o1.slider("Protective Put Strike (% Out-of-the-Money)", min_value=2, max_value=10, value=5) / 100.0
+    iv_mult = o2.slider("Implied Vol Premium over Realized Vol", min_value=1.00, max_value=1.35, value=1.10, step=0.05)
+
+    hedge_res = simulate_options_hedge_overlay(
+        portfolio_returns=primary_backtest.net_returns,
+        put_otm_pct=float(put_otm),
+        risk_free_rate=risk_free_rate,
+        implied_vol_premium=float(iv_mult),
+    )
+    render_kpi_grid(
+        [
+            KPICardData(
+                label="Unhedged Max DD / CAGR",
+                value=_format_pct(hedge_res.unhedged_summary.max_drawdown),
+                delta=f"CAGR {_format_pct(hedge_res.unhedged_summary.cagr)}",
+                delta_tone="neg",
+                subtitle="Raw portfolio drawdown with no derivatives protection.",
+            ),
+            KPICardData(
+                label=f"{put_otm * 100.0:.0f}% OTM Put Hedge DD",
+                value=_format_pct(hedge_res.protective_put_summary.max_drawdown),
+                delta=f"Cost {hedge_res.average_monthly_put_cost * 100.0:.2f}%/mo",
+                delta_tone="pos",
+                subtitle=f"Put triggered in {hedge_res.put_payout_months} of {hedge_res.total_months} months.",
+            ),
+            KPICardData(
+                label="Zero-Cost Collar Max DD",
+                value=_format_pct(hedge_res.zero_cost_collar_summary.max_drawdown),
+                delta=f"Cap +{hedge_res.average_collar_call_cap * 100.0:.1f}%/mo",
+                delta_tone="pos",
+                subtitle=f"Zero upfront premium; CAGR {_format_pct(hedge_res.zero_cost_collar_summary.cagr)}.",
+            ),
+        ]
+    )
+
+    hedge_fig = go.Figure()
+    hedge_fig.add_trace(
+        go.Scatter(
+            x=hedge_res.unhedged_equity.index,
+            y=hedge_res.unhedged_equity.values * 100.0,
+            mode="lines",
+            name="Unhedged Equity",
+            line={"color": GROWW_AMBER, "width": 2.0, "dash": "dash"},
+        )
+    )
+    hedge_fig.add_trace(
+        go.Scatter(
+            x=hedge_res.protective_put_equity.index,
+            y=hedge_res.protective_put_equity.values * 100.0,
+            mode="lines",
+            name=f"Rolling {put_otm * 100.0:.0f}% OTM Protective Put",
+            line={"color": GROWW_INDIGO, "width": 2.3},
+        )
+    )
+    hedge_fig.add_trace(
+        go.Scatter(
+            x=hedge_res.zero_cost_collar_equity.index,
+            y=hedge_res.zero_cost_collar_equity.values * 100.0,
+            mode="lines",
+            name="Zero-Cost Collar Overlay",
+            line={"color": GROWW_MINT, "width": 2.6},
+        )
+    )
+    apply_groww_plotly_theme(
+        hedge_fig,
+        title="Options Tail-Hedge Overlay — Unhedged vs. Protective Put vs. Zero-Cost Collar",
+        xaxis_title="Date",
+        yaxis_title="Indexed Value (₹)",
+        height=390,
+        show_range_selector=True,
+    )
+    st.plotly_chart(hedge_fig, width="stretch", theme=None)
+
+    spot_ref = float(benchmark_prices.iloc[-1]) if not benchmark_prices.empty else 24000.0
+    vol_ref = float(primary_backtest.net_returns.iloc[-63:].std(ddof=1) * np.sqrt(252.0) * iv_mult)
+    chain_opt_type = st.radio("Option Chain Surface Type", options=["put", "call"], format_func=lambda s: f"European {s.title()}s", horizontal=True)
+    chain_df = compute_option_chain_surface(spot=spot_ref, risk_free_rate=risk_free_rate, volatility=max(vol_ref, 0.10), option_type=chain_opt_type)
+    st.dataframe(
+        _safe_style_table(
+            chain_df[chain_df["Expiry (Days)"].isin([7, 30, 90])],
+            {
+                "Strike (₹)": "₹{:,.0f}",
+                "Premium (₹)": "₹{:,.2f}",
+                "Premium (% Spot)": "{:.2%}",
+                "Delta": "{:+.3f}",
+                "Gamma": "{:.6f}",
+                "Vega (1% Vol)": "₹{:,.2f}",
+                "Theta (Daily ₹)": "₹{:,.2f}",
+            },
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+
+
+def _render_style_and_kelly_tab(
+    stock_prices: pd.DataFrame,
+    benchmark_prices: pd.Series,
+    fundamentals: pd.DataFrame,
+    primary_backtest,
+    max_weight: float,
+    risk_free_rate: float,
+) -> None:
+    render_insight_callout(
+        title="Multi-Factor Style Regression (Fama-French Style) & Fractional Kelly Sizing",
+        body=(
+            "Decomposes your strategy's returns across Market, Momentum, Low-Volatility, Value, and Quality factor premia with Newey-West HAC t-statistics and VIF diagnostics, "
+            "then benchmarks Fractional Kelly optimal geometric wealth sizing against standard Markowitz."
+        ),
+        tone="mint",
+    )
+
+    if not benchmark_prices.empty and stock_prices.shape[0] > 300:
+        factor_rets = cached_factor_returns(stock_prices, benchmark_prices, fundamentals, risk_free_rate)
+        reg = run_multifactor_style_regression(
+            portfolio_returns=primary_backtest.net_returns,
+            factor_returns=factor_rets,
+            risk_free_rate=risk_free_rate,
+        )
+        render_kpi_grid(
+            [
+                KPICardData(
+                    label="Multi-Factor Alpha",
+                    value=_format_pct(reg.annualized_alpha, signed=True),
+                    delta=f"t = {reg.alpha_hac_t_stat:+.2f}",
+                    delta_tone="pos" if reg.alpha_p_value < 0.05 else "neutral",
+                    subtitle=f"Unexplained excess return after controlling for all 5 style factors (p={reg.alpha_p_value:.3f}).",
+                ),
+                KPICardData(
+                    label="Model R² / Adj. R²",
+                    value=_format_pct(reg.r_squared),
+                    delta=f"Adj {_format_pct(reg.adjusted_r_squared)}",
+                    delta_tone="neutral",
+                    subtitle="Share of daily portfolio variance explained by style factors.",
+                ),
+                KPICardData(
+                    label="Regression Sample",
+                    value=f"{reg.observations:,}d",
+                    subtitle="Overlapping daily observations with Bartlett-kernel HAC errors.",
+                ),
+            ]
+        )
+
+        st.dataframe(
+            _safe_style_table(
+                reg.factor_loadings,
+                {
+                    "Beta Exposure": "{:+.3f}",
+                    "HAC t-Stat": "{:+.2f}",
+                    "p-Value": "{:.4f}",
+                    "VIF": "{:.2f}",
+                },
+            ),
+            width="stretch",
+            hide_index=True,
+        )
+
+        if not reg.rolling_betas.empty:
+            rb_fig = go.Figure()
+            for col in reg.rolling_betas.columns:
+                rb_fig.add_trace(
+                    go.Scatter(
+                        x=reg.rolling_betas.index,
+                        y=reg.rolling_betas[col].values,
+                        mode="lines",
+                        name=col,
+                        line={"width": 2.2},
+                    )
+                )
+            rb_fig.add_hline(y=0.0, line_dash="dot", line_color="#64748B")
+            apply_groww_plotly_theme(
+                rb_fig,
+                title="Rolling 126-Day Multi-Factor Style Betas (Style Drift Monitor)",
+                xaxis_title="Date",
+                yaxis_title="Factor Beta",
+                height=370,
+            )
+            st.plotly_chart(rb_fig, width="stretch", theme=None)
+
+    st.divider()
+    render_section_header(
+        "Fractional Kelly Criterion Position Sizing",
+        "Maximizes long-run compounded geometric wealth g(w) = r + w'(μ-r) - ½w'Σw while scaling leverage via Half-Kelly or Quarter-Kelly to curb drawdowns.",
+    )
+    kelly_frac = st.slider("Kelly Fraction Multiplier", min_value=0.10, max_value=1.00, value=0.50, step=0.05)
+    asset_returns = stock_prices.pct_change(fill_method=None).dropna(how="any")
+    kelly_res = compute_fractional_kelly_allocation(
+        returns=asset_returns,
+        kelly_fraction=float(kelly_frac),
+        risk_free_rate=risk_free_rate,
+        max_weight=max_weight,
+    )
+    render_kpi_grid(
+        [
+            KPICardData(
+                label=f"Kelly ({kelly_frac:.2f}x) Geom. Growth",
+                value=_format_pct(kelly_res.geometric_growth_rate),
+                delta=f"Exp {_format_pct(kelly_res.expected_return)}",
+                delta_tone="pos",
+                subtitle="Compounded long-run growth rate after volatility drag.",
+            ),
+            KPICardData(
+                label="Kelly Volatility & Sharpe",
+                value=_format_pct(kelly_res.volatility),
+                delta=f"Sharpe {_format_num(kelly_res.sharpe_ratio)}",
+                delta_tone="pos" if kelly_res.sharpe_ratio >= 0.7 else "neutral",
+                subtitle="Annualized volatility and risk-adjusted efficiency.",
+            ),
+            KPICardData(
+                label="Equity Deployment",
+                value=_format_pct(kelly_res.gross_leverage),
+                delta=f"Cash {_format_pct(max(1.0 - kelly_res.gross_leverage, 0.0))}",
+                delta_tone="neutral",
+                subtitle="Residual cash automatically earns the India risk-free rate.",
+            ),
+        ]
+    )
+    kl, kr = st.columns([1.1, 1.3])
+    with kl:
+        st.dataframe(
+            _safe_style_table(
+                kelly_res.comparison_table,
+                {
+                    "Equity Exposure": "{:.1%}",
+                    "Expected Return": "{:.2%}",
+                    "Annual Volatility": "{:.2%}",
+                    "Sharpe Ratio": "{:.2f}",
+                    "Geometric Growth Rate": "{:.2%}",
+                },
+            ),
+            width="stretch",
+            hide_index=True,
+        )
+    with kr:
+        kw = kelly_res.weights[kelly_res.weights > 1e-4].sort_values(ascending=True)
+        k_fig = go.Figure(
+            go.Bar(
+                x=kw.values * 100.0,
+                y=[t.replace(".NS", "") for t in kw.index],
+                orientation="h",
+                marker_color=GROWW_MINT,
+            )
+        )
+        apply_groww_plotly_theme(
+            k_fig,
+            title=f"Fractional Kelly ({kelly_frac:.2f}x) Weights (%)",
+            xaxis_title="Weight (%)",
+            height=340,
+        )
+        k_fig.update_layout(hovermode="closest")
+        st.plotly_chart(k_fig, width="stretch", theme=None)
 
 
 def _render_audit_tab(
@@ -2430,6 +3142,7 @@ def main() -> None:
 
         preset_universes: dict[str, list[str]] = {
             "Nifty Top 20 (Recommended)": list(DEFAULT_NSE_UNIVERSE[:20]),
+            "Multi-Asset (Equity + Gold + Debt)": [*DEFAULT_NSE_UNIVERSE[:18], *MULTI_ASSET_ETFS],
             "Nifty Top 12 (Fast)": list(DEFAULT_NSE_UNIVERSE[:12]),
             "Full 30 NSE Leaders": list(DEFAULT_NSE_UNIVERSE),
             "Banks & IT Core (10)": [
@@ -2458,8 +3171,8 @@ def main() -> None:
 
         with st.expander(f"Edit Individual Stocks ({len(preset_universes[preset_choice])} preset)", expanded=False):
             selected_tickers = st.multiselect(
-                "NSE Equities (.NS)",
-                options=list(DEFAULT_NSE_UNIVERSE),
+                "NSE Equities & ETFs (.NS)",
+                options=[*DEFAULT_NSE_UNIVERSE, *MULTI_ASSET_ETFS],
                 default=preset_universes[preset_choice],
                 key=f"tickers_{preset_choice}",
             )
@@ -2536,6 +3249,8 @@ def main() -> None:
     if refresh_clicked:
         load_market_dataset.clear()
         cached_universe_stochastics.clear()
+        cached_cointegrated_pairs.clear()
+        cached_factor_returns.clear()
 
     with st.spinner("Loading NSE OHLCV prices and lagged fundamentals from SQLite cache..."):
         try:
@@ -2608,20 +3323,31 @@ def main() -> None:
     if pulse_items:
         render_market_pulse_strip(pulse_items)
 
-    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs(
+    tab0, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11 = st.tabs(
         [
+            "Overview & PDF",
             "Factor Backtest",
             "Markowitz & Walk-Forward",
             "Black-Litterman",
             "HRP & RMT",
             "Tail Risk & Stress",
             "Stock Trend Lab",
+            "Pairs & Options",
+            "Style & Kelly",
             "Attribution & ₹ Desk",
             "Factor Rank IC",
             "Audit & Costs",
         ]
     )
 
+    with tab0:
+        _render_overview_tab(
+            stock_prices=stock_prices,
+            benchmark_prices=benchmark_prices,
+            strategy_results=strategy_results,
+            primary_strategy=primary_strategy,
+            risk_free_rate=risk_free_rate,
+        )
     with tab1:
         _render_backtest_tab(strategy_results, primary_strategy)
     with tab2:
@@ -2664,6 +3390,23 @@ def main() -> None:
     with tab6:
         _render_stochastic_trend_tab(stock_prices=stock_prices)
     with tab7:
+        _render_pairs_and_options_tab(
+            stock_prices=stock_prices,
+            benchmark_prices=benchmark_prices,
+            primary_backtest=primary_res,
+            risk_free_rate=risk_free_rate,
+            cost_model=cost_model,
+        )
+    with tab8:
+        _render_style_and_kelly_tab(
+            stock_prices=stock_prices,
+            benchmark_prices=benchmark_prices,
+            fundamentals=fundamentals,
+            primary_backtest=primary_res,
+            max_weight=max_weight,
+            risk_free_rate=risk_free_rate,
+        )
+    with tab9:
         _render_attribution_and_blotter_tab(
             stock_prices=stock_prices,
             benchmark_prices=benchmark_prices,
@@ -2672,9 +3415,9 @@ def main() -> None:
             risk_free_rate=risk_free_rate,
             cost_model=cost_model,
         )
-    with tab8:
+    with tab10:
         _render_factor_ic_tab(stock_prices=stock_prices, fundamentals=fundamentals)
-    with tab9:
+    with tab11:
         _render_audit_tab(stock_prices, status_df, cost_model)
 
 

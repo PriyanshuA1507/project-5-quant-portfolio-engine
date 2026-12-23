@@ -12,6 +12,18 @@ import yfinance as yf
 
 BENCHMARK_TICKER = "^NSEI"
 
+MULTI_ASSET_ETFS: tuple[str, ...] = (
+    "GOLDBEES.NS",
+    "LIQUIDBEES.NS",
+)
+
+SECTOR_INDEX_TICKERS: dict[str, str] = {
+    "Nifty Bank": "^NSEBANK",
+    "Nifty IT": "^CNXIT",
+    "Nifty Pharma": "^CNXPHARMA",
+    "Nifty FMCG": "^CNXFMCG",
+}
+
 DEFAULT_NSE_UNIVERSE: tuple[str, ...] = (
     "HDFCBANK.NS",
     "ICICIBANK.NS",
@@ -85,6 +97,8 @@ SECTOR_MAP: dict[str, str] = {
     "GRASIM.NS": "Materials",
     "BHARTIARTL.NS": "Telecom",
     "ADANIPORTS.NS": "Infrastructure",
+    "GOLDBEES.NS": "Gold ETF",
+    "LIQUIDBEES.NS": "Liquid Debt",
 }
 
 SURVIVORSHIP_BIAS_NOTICE = (
@@ -228,13 +242,146 @@ def audit_price_series(
 
 
 class MarketDataCache:
-    def __init__(self, db_path: str | Path = "data/nse_market_cache.sqlite") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = "data/nse_market_cache.sqlite",
+        snapshot_dir: str | Path | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot_dir = Path(snapshot_dir) if snapshot_dir is not None else self.db_path.parent
         self._initialize_schema()
+        self._bootstrap_from_parquet_snapshot_if_empty()
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.db_path)
+
+    def _bootstrap_from_parquet_snapshot_if_empty(self) -> None:
+        with self._connect() as conn:
+            price_count = int(conn.execute("SELECT COUNT(*) FROM ohlcv_prices").fetchone()[0])
+            fund_count = int(conn.execute("SELECT COUNT(*) FROM fundamentals").fetchone()[0])
+
+        price_snap = self.snapshot_dir / "nse_snapshot.parquet"
+        if price_count == 0 and price_snap.exists():
+            try:
+                snap_df = pd.read_parquet(price_snap)
+                if not snap_df.empty:
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    snap_df["date"] = pd.to_datetime(snap_df["date"]).dt.strftime("%Y-%m-%d")
+                    rows = [
+                        (
+                            str(r.ticker),
+                            str(r.date),
+                            float(r.close),
+                            float(r.close),
+                            float(r.close),
+                            float(r.close),
+                            0.0,
+                        )
+                        for r in snap_df.itertuples(index=False)
+                        if pd.notna(r.close) and float(r.close) > 0.0
+                    ]
+                    meta_rows = []
+                    for ticker, grp in snap_df.groupby("ticker"):
+                        meta_rows.append(
+                            (
+                                str(ticker),
+                                str(grp["date"].min()),
+                                str(grp["date"].max()),
+                                int(len(grp)),
+                                now_iso,
+                            )
+                        )
+                    with self._connect() as conn:
+                        conn.executemany(
+                            """
+                            INSERT OR REPLACE INTO ohlcv_prices
+                                (ticker, date, open, high, low, close, volume)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            rows,
+                        )
+                        conn.executemany(
+                            """
+                            INSERT OR REPLACE INTO cache_metadata
+                                (ticker, start_date, end_date, row_count, last_updated)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            meta_rows,
+                        )
+            except Exception:
+                pass
+
+        fund_snap = self.snapshot_dir / "nse_fundamentals_snapshot.parquet"
+        if fund_count == 0 and fund_snap.exists():
+            try:
+                f_df = pd.read_parquet(fund_snap)
+                if not f_df.empty:
+                    f_rows = [
+                        (
+                            str(r.ticker),
+                            pd.Timestamp(r.fiscal_date).strftime("%Y-%m-%d"),
+                            pd.Timestamp(r.available_date).strftime("%Y-%m-%d"),
+                            None if pd.isna(r.net_income) else float(r.net_income),
+                            None if pd.isna(r.stockholders_equity) else float(r.stockholders_equity),
+                            None if pd.isna(r.shares_outstanding) else float(r.shares_outstanding),
+                            None if pd.isna(r.roe) else float(r.roe),
+                            None if pd.isna(r.trailing_eps) else float(r.trailing_eps),
+                            str(r.fetched_at),
+                        )
+                        for r in f_df.itertuples(index=False)
+                    ]
+                    with self._connect() as conn:
+                        conn.executemany(
+                            """
+                            INSERT OR REPLACE INTO fundamentals (
+                                ticker,
+                                fiscal_date,
+                                available_date,
+                                net_income,
+                                stockholders_equity,
+                                shares_outstanding,
+                                roe,
+                                trailing_eps,
+                                fetched_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            f_rows,
+                        )
+            except Exception:
+                pass
+
+    def export_parquet_snapshots(self, output_dir: str | Path | None = None) -> tuple[Path, Path]:
+        target_dir = Path(output_dir) if output_dir is not None else self.snapshot_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        price_path = target_dir / "nse_snapshot.parquet"
+        fund_path = target_dir / "nse_fundamentals_snapshot.parquet"
+        with self._connect() as conn:
+            prices_df = pd.read_sql_query(
+                "SELECT ticker, date, close FROM ohlcv_prices ORDER BY ticker ASC, date ASC",
+                conn,
+            )
+            fund_df = pd.read_sql_query(
+                """
+                SELECT
+                    ticker,
+                    fiscal_date,
+                    available_date,
+                    net_income,
+                    stockholders_equity,
+                    shares_outstanding,
+                    roe,
+                    trailing_eps,
+                    fetched_at
+                FROM fundamentals
+                ORDER BY ticker ASC, available_date ASC
+                """,
+                conn,
+            )
+        prices_df.to_parquet(price_path, index=False, compression="snappy")
+        fund_df.to_parquet(fund_path, index=False, compression="snappy")
+        return price_path, fund_path
 
     def _initialize_schema(self) -> None:
         with self._connect() as conn:

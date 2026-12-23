@@ -25,6 +25,8 @@ from src.black_litterman import (
 from src.data_loader import (
     BENCHMARK_TICKER,
     DEFAULT_NSE_UNIVERSE,
+    MULTI_ASSET_ETFS,
+    SECTOR_INDEX_TICKERS,
     SECTOR_MAP,
     SURVIVORSHIP_BIAS_NOTICE,
     MarketDataCache,
@@ -45,6 +47,13 @@ from src.factor_engine import (
     cross_sectional_rank,
     cross_sectional_zscore,
 )
+from src.factor_regression import (
+    KellyAllocationResult,
+    MultiFactorRegressionResult,
+    build_long_short_factor_returns,
+    compute_fractional_kelly_allocation,
+    run_multifactor_style_regression,
+)
 from src.hrp_allocator import (
     HRPResult,
     MarchenkoPasturResult,
@@ -63,6 +72,32 @@ from src.optimizer import (
     optimize_min_variance,
     optimize_risk_parity,
     optimize_target_return,
+)
+from src.options_hedging import (
+    OptionGreeksResult,
+    OptionsHedgeOverlayResult,
+    black_scholes_price_and_greeks,
+    compute_option_chain_surface,
+    simulate_options_hedge_overlay,
+    solve_zero_cost_collar_call_strike,
+)
+from src.pairs_trading import (
+    ADFTestResult,
+    KalmanPairBacktestResult,
+    PairCointegrationCandidate,
+    augmented_dickey_fuller_test,
+    backtest_kalman_pair,
+    estimate_kalman_hedge_ratio,
+    scan_cointegrated_pairs,
+)
+from src.pdf_report import generate_fund_factsheet_pdf
+from src.rebalancer import (
+    HoldingPosition,
+    IndianTaxRules,
+    TaxAwareRebalanceResult,
+    TurnoverPenalizedResult,
+    compute_tax_aware_rebalance_plan,
+    optimize_turnover_penalized_portfolio,
 )
 from src.risk_analytics import (
     INDIAN_STRESS_REGIMES,

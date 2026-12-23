@@ -36,27 +36,42 @@ flowchart LR
 
 ```text
 project-5-quant-portfolio-engine/
+├── api/
+│   └── main.py                 # Production FastAPI REST API with OpenAPI/Swagger schemas
 ├── app/
-│   ├── streamlit_app.py        # Interactive 9-tab Groww-inspired Plotly & Streamlit dashboard
+│   ├── streamlit_app.py        # Interactive 12-tab Groww-inspired Plotly & Streamlit dashboard
 │   └── ui_theme.py             # Groww dark fintech CSS design system, KPI cards & Plotly theme
+├── data/
+│   ├── nse_snapshot.parquet    # Pre-seeded 7Y multi-asset NSE snapshot for instant cloud cold start
+│   └── nse_fundamentals_snapshot.parquet
 ├── src/
 │   ├── __init__.py
-│   ├── data_loader.py          # NSE .NS / ^NSEI ingestion, SQLite cache, income_stmt/balance_sheet fundamentals, audit
+│   ├── data_loader.py          # NSE .NS / Gold & Liquid ETFs / ^NSEI ingestion, SQLite + Parquet cold-start cache
 │   ├── factor_engine.py        # Causal cross-sectional z-scoring, ranking & Spearman Rank IC / ICIR
+│   ├── factor_regression.py    # Multi-factor OLS style attribution (HAC t-stats, VIF) & Fractional Kelly sizing
 │   ├── backtester.py           # Monthly/Quarterly rebalancing, walk-forward optimizers/HRP, vol targeting & Indian costs
 │   ├── optimizer.py            # Ledoit-Wolf shrinkage + SciPy SLSQP Efficient Frontier, Max Sharpe, Min Var, Risk Parity
 │   ├── black_litterman.py      # Bayesian Black-Litterman equilibrium prior, absolute/relative & factor-implied views
 │   ├── hrp_allocator.py        # Marchenko-Pastur Random Matrix Theory denoising & López de Prado HRP allocator
+│   ├── pairs_trading.py        # Engle-Granger / ADF cointegration scanner & causal Kalman-filter pairs backtester
+│   ├── options_hedging.py      # Black-Scholes-Merton Greeks & rolling Protective Put / Zero-Cost Collar simulator
+│   ├── rebalancer.py           # L1 turnover-penalized optimizer & Indian STCG/LTCG tax-aware delta rebalancer
 │   ├── stochastic_analytics.py # GARCH(1,1) MLE, Hurst R/S, Variance Ratios, Ornstein-Uhlenbeck, Kalman Filter & EM Regimes
 │   ├── attribution.py          # Brinson-Hood-Beebower sector attribution, Newey-West HAC alpha t-stat & ₹ order blotter
+│   ├── pdf_report.py           # 2-page AMC-style Institutional PDF Fund Fact Sheet generator
 │   └── risk_analytics.py       # Drawdowns, Monthly Matrix, Stress Replay, Gaussian & Student-t Cholesky MC VaR/CVaR
 ├── tests/
 │   ├── test_attribution.py     # Exact BHB reconciliation, Newey-West HAC alpha significance & ₹ capital conservation tests
 │   ├── test_backtester.py      # Look-ahead bias invariance, vol targeting, Rank IC, transaction cost drag tests
 │   ├── test_black_litterman.py # Zero-views prior identity, confidence monotonicity, relative tilt & PD covariance tests
 │   ├── test_data_loader.py     # Ticker normalization, MultiIndex extraction, SQLite round-trip & corporate action tests
+│   ├── test_factor_regression.py # Multi-factor beta recovery, HAC t-stats & Fractional Kelly bounds tests
 │   ├── test_hrp.py             # Marchenko-Pastur PDF/trace/conditioning, HRP clustering & walk-forward causality tests
 │   ├── test_optimizer.py       # Ledoit-Wolf shrinkage, simplex/box bounds, optimality, Risk Parity dispersion tests
+│   ├── test_options_hedging.py # Put-Call Parity, Greek bounds, Zero-Cost Collar & Protective Put crash tests
+│   ├── test_pairs_trading.py   # ADF stationarity, Engle-Granger cointegration, Kalman beta & zero look-ahead tests
+│   ├── test_pdf_and_api.py     # Valid PDF byte generation & FastAPI REST endpoint schema tests
+│   ├── test_rebalancer.py      # L1 turnover suppression & exact Indian STCG/LTCG tax exemption tests
 │   ├── test_risk_metrics.py    # Gaussian & Student-t VaR/CVaR inequalities, stress replay & Cholesky tests
 │   └── test_stochastic.py      # GARCH(1,1) MLE convergence, Hurst separation, OU half-life, Kalman & EM regime tests
 ├── .streamlit/
@@ -164,8 +179,11 @@ pip install -r requirements.txt
 # Run the quantitative verification & unit test suite
 pytest
 
-# Launch the interactive Streamlit dashboard
+# Launch the interactive 12-tab Streamlit dashboard
 streamlit run app/streamlit_app.py
+
+# Launch the FastAPI REST backend with interactive Swagger docs (/docs)
+uvicorn api.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 ### Automated Verification Checklist (`pytest`)

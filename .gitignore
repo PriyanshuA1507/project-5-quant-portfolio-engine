@@ -5,5 +5,7 @@ __pycache__/
 data/*.sqlite
 data/*.db
 data/*.parquet
+!data/nse_snapshot.parquet
+!data/nse_fundamentals_snapshot.parquet
 .DS_Store
 .env
