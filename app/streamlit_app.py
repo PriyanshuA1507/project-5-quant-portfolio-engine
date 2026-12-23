@@ -22,7 +22,9 @@ from app.ui_theme import (
     GROWW_PURPLE,
     GROWW_SKY,
     KPICardData,
+    WatchlistItem,
     apply_groww_plotly_theme,
+    get_active_palette,
     inject_groww_styles,
     render_glossary_expander,
     render_hero_header,
@@ -33,6 +35,7 @@ from app.ui_theme import (
     render_sidebar_header,
     render_sidebar_summary,
     render_stock_header_card,
+    render_watchlist_grid,
 )
 from src.attribution import (
     compute_brinson_attribution,
@@ -165,12 +168,76 @@ def load_market_dataset(
     return stock_prices, benchmark, fundamentals, status_df
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_base_optimized_weights(
+    stock_prices: pd.DataFrame,
+    max_weight: float,
+    risk_free_rate: float,
+    use_ledoit_wolf: bool,
+) -> dict[str, pd.Series]:
+    returns = stock_prices.pct_change(fill_method=None).dropna(how="any")
+    n_assets = returns.shape[1]
+    effective_cap = max(max_weight, 1.0 / max(n_assets, 1) + 0.01)
+    constraints = OptimizationConstraints(
+        min_weight=0.0,
+        max_weight=min(1.0, effective_cap),
+        risk_free_rate=risk_free_rate,
+        covariance_shrinkage=None if use_ledoit_wolf else 0.0,
+    )
+    ef = compute_efficient_frontier(returns=returns, constraints=constraints, n_points=12)
+    hrp = compute_hrp_allocation(
+        returns=returns,
+        risk_free_rate=risk_free_rate,
+        min_weight=0.0,
+        max_weight=min(1.0, effective_cap),
+    )
+    bl = compute_black_litterman(
+        returns=returns,
+        views=[],
+        config=BlackLittermanConfig(
+            risk_free_rate=risk_free_rate,
+            min_weight=0.0,
+            max_weight=min(1.0, effective_cap),
+            covariance_shrinkage=None if use_ledoit_wolf else 0.0,
+        ),
+    )
+    return {
+        "Maximum Sharpe": ef.max_sharpe.weights,
+        "Minimum Variance": ef.min_variance.weights,
+        "Risk Parity": ef.risk_parity.weights,
+        "Equal Weight": ef.equal_weight.weights,
+        "Hierarchical Risk Parity (HRP)": hrp.portfolio.weights,
+        "Black-Litterman Posterior": bl.optimized_portfolio.weights,
+    }
+
+
+def _signed_cell_style(val: object, pos_color: str, neg_color: str) -> str:
+    if isinstance(val, (int, float, np.floating)) and not pd.isna(val):
+        if float(val) > 1e-9:
+            return f"color: {pos_color}; font-weight: 600;"
+        if float(val) < -1e-9:
+            return f"color: {neg_color}; font-weight: 600;"
+    return ""
+
+
 def _safe_style_table(df: pd.DataFrame, formatters: dict[str, str]):
     cleaned = df.copy()
-    for col in formatters:
+    signed_cols: list[str] = []
+    for col, fmt in formatters.items():
         if col in cleaned.columns:
             cleaned[col] = pd.to_numeric(cleaned[col], errors="coerce")
-    return cleaned.style.format(formatters, na_rep="N/A")
+            if "+" in fmt or any(
+                key in col for key in ("CAGR", "Return", "Alpha", "Drawdown", "Tilt", "Effect", "P&L", "Drift")
+            ):
+                signed_cols.append(col)
+    styler = cleaned.style.format(formatters, na_rep="N/A")
+    if signed_cols:
+        pal = get_active_palette()
+        styler = styler.map(
+            lambda v: _signed_cell_style(v, pal.mint, pal.coral),
+            subset=signed_cols,
+        )
+    return styler
 
 
 def _format_pct(value: float | None, signed: bool = False) -> str:
@@ -472,6 +539,34 @@ def _render_overview_tab(
         )
         hold_fig.update_layout(hovermode="closest")
         st.plotly_chart(hold_fig, width="stretch", theme=None)
+
+    render_section_header(
+        "Active NSE Portfolio Watchlist",
+        "Live Groww-style snapshot of top portfolio constituents with ₹ LTP, 1-year change, portfolio weight, and 52-week range position.",
+    )
+    watch_tickers = list(latest_w[latest_w > 1e-4].sort_values(ascending=False).index[:8])
+    if not watch_tickers:
+        watch_tickers = list(stock_prices.columns[:8])
+    watch_items: list[WatchlistItem] = []
+    for sym in watch_tickers:
+        s_clean = stock_prices[sym].dropna()
+        if s_clean.empty:
+            continue
+        ltp = float(s_clean.iloc[-1])
+        ret_1y = float(ltp / float(s_clean.iloc[-253]) - 1.0) if s_clean.shape[0] > 252 else None
+        recent_w = s_clean.iloc[-min(252, s_clean.shape[0]) :]
+        watch_items.append(
+            WatchlistItem(
+                ticker=str(sym),
+                sector=SECTOR_MAP.get(str(sym), "NSE Equity"),
+                price=ltp,
+                return_1y=ret_1y,
+                low_52w=float(recent_w.min()),
+                high_52w=float(recent_w.max()),
+                weight=float(latest_w.get(sym, 0.0)),
+            )
+        )
+    render_watchlist_grid(watch_items)
 
     render_section_header(
         "Institutional Report Exports",
@@ -1685,7 +1780,7 @@ def _render_risk_tab(
         line_color=GROWW_SKY,
         annotation_text=f"Gauss 99% CVaR: -{mc_gauss.cvar_99:.2%}",
         annotation_position="top right",
-        annotation_bgcolor="#121417",
+        annotation_bgcolor=get_active_palette().hover_bg,
     )
     hist_fig.add_vline(
         x=-mc_t.cvar_99 * 100.0,
@@ -1695,7 +1790,7 @@ def _render_risk_tab(
         annotation_text=f"Student-t 99% CVaR: -{mc_t.cvar_99:.2%}",
         annotation_position="top left",
         annotation_yshift=-26,
-        annotation_bgcolor="#121417",
+        annotation_bgcolor=get_active_palette().hover_bg,
     )
     apply_groww_plotly_theme(
         hist_fig,
@@ -1979,7 +2074,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
             y=price_series.values,
             mode="lines",
             name=f"{selected_ticker.replace('.NS', '')} Price (₹)",
-            line={"color": "#E2E8F0", "width": 1.8},
+            line={"color": get_active_palette().text, "width": 1.8},
         )
     )
     price_fig.add_trace(
@@ -3135,10 +3230,16 @@ def main() -> None:
         layout="wide",
         initial_sidebar_state="expanded",
     )
-    inject_groww_styles()
 
     with st.sidebar:
         render_sidebar_header()
+        theme_choice = st.radio(
+            "Appearance Theme",
+            options=["dark", "light"],
+            format_func=lambda m: "Groww Dark Pro" if m == "dark" else "Groww Classic Light",
+            horizontal=True,
+            key="ui_theme_mode",
+        )
 
         preset_universes: dict[str, list[str]] = {
             "Nifty Top 20 (Recommended)": list(DEFAULT_NSE_UNIVERSE[:20]),
@@ -3242,6 +3343,8 @@ def main() -> None:
         )
         refresh_clicked = st.button("Refresh Live NSE Data", width="stretch")
 
+    inject_groww_styles(mode=theme_choice)
+
     if len(selected_tickers) < 5:
         st.error("Select at least 5 NSE tickers to run multi-factor backtests and optimization.")
         return
@@ -3251,6 +3354,7 @@ def main() -> None:
         cached_universe_stochastics.clear()
         cached_cointegrated_pairs.clear()
         cached_factor_returns.clear()
+        cached_base_optimized_weights.clear()
 
     with st.spinner("Loading NSE OHLCV prices and lagged fundamentals from SQLite cache..."):
         try:
@@ -3323,24 +3427,30 @@ def main() -> None:
     if pulse_items:
         render_market_pulse_strip(pulse_items)
 
-    tab0, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11 = st.tabs(
-        [
-            "Overview & PDF",
-            "Factor Backtest",
-            "Markowitz & Walk-Forward",
-            "Black-Litterman",
-            "HRP & RMT",
-            "Tail Risk & Stress",
-            "Stock Trend Lab",
-            "Pairs & Options",
-            "Style & Kelly",
-            "Attribution & ₹ Desk",
-            "Factor Rank IC",
-            "Audit & Costs",
-        ]
+    workspace_options = [
+        "Home",
+        "Strategies & Factors",
+        "Portfolio Lab",
+        "Risk & Derivatives",
+        "Stock Lab & Trade Desk",
+    ]
+    active_workspace = st.segmented_control(
+        "Workspace Navigation",
+        options=workspace_options,
+        default="Home",
+        label_visibility="collapsed",
+    )
+    if active_workspace is None:
+        active_workspace = "Home"
+
+    base_optimized_weights = cached_base_optimized_weights(
+        stock_prices=stock_prices,
+        max_weight=max_weight,
+        risk_free_rate=risk_free_rate,
+        use_ledoit_wolf=use_ledoit_wolf,
     )
 
-    with tab0:
+    if active_workspace == "Home":
         _render_overview_tab(
             stock_prices=stock_prices,
             benchmark_prices=benchmark_prices,
@@ -3348,77 +3458,83 @@ def main() -> None:
             primary_strategy=primary_strategy,
             risk_free_rate=risk_free_rate,
         )
-    with tab1:
-        _render_backtest_tab(strategy_results, primary_strategy)
-    with tab2:
-        optimized_weights = _render_optimizer_tab(
-            stock_prices=stock_prices,
-            benchmark_prices=benchmark_prices,
-            max_weight=max_weight,
-            risk_free_rate=risk_free_rate,
-            use_ledoit_wolf=use_ledoit_wolf,
-            base_cfg=base_cfg,
-        )
-    with tab3:
-        bl_weights = _render_black_litterman_tab(
-            stock_prices=stock_prices,
-            benchmark_prices=benchmark_prices,
-            latest_snapshot=primary_res.latest_factor_snapshot,
-            max_weight=max_weight,
-            risk_free_rate=risk_free_rate,
-            use_ledoit_wolf=use_ledoit_wolf,
-        )
-        optimized_weights["Black-Litterman Posterior"] = bl_weights
-    with tab4:
-        hrp_weights = _render_hrp_rmt_tab(
-            stock_prices=stock_prices,
-            optimized_weights=optimized_weights,
-            max_weight=max_weight,
-            risk_free_rate=risk_free_rate,
-        )
-        optimized_weights["Hierarchical Risk Parity (HRP)"] = hrp_weights
-    with tab5:
-        _render_risk_tab(
-            stock_prices=stock_prices,
-            benchmark_prices=benchmark_prices,
-            optimized_weights=optimized_weights,
-            primary_backtest=primary_res,
-            horizon_days=int(horizon_days),
-            n_simulations=int(n_simulations),
-            student_t_df=float(student_t_df),
-        )
-    with tab6:
-        _render_stochastic_trend_tab(stock_prices=stock_prices)
-    with tab7:
-        _render_pairs_and_options_tab(
-            stock_prices=stock_prices,
-            benchmark_prices=benchmark_prices,
-            primary_backtest=primary_res,
-            risk_free_rate=risk_free_rate,
-            cost_model=cost_model,
-        )
-    with tab8:
-        _render_style_and_kelly_tab(
-            stock_prices=stock_prices,
-            benchmark_prices=benchmark_prices,
-            fundamentals=fundamentals,
-            primary_backtest=primary_res,
-            max_weight=max_weight,
-            risk_free_rate=risk_free_rate,
-        )
-    with tab9:
-        _render_attribution_and_blotter_tab(
-            stock_prices=stock_prices,
-            benchmark_prices=benchmark_prices,
-            optimized_weights=optimized_weights,
-            primary_backtest=primary_res,
-            risk_free_rate=risk_free_rate,
-            cost_model=cost_model,
-        )
-    with tab10:
-        _render_factor_ic_tab(stock_prices=stock_prices, fundamentals=fundamentals)
-    with tab11:
-        _render_audit_tab(stock_prices, status_df, cost_model)
+    elif active_workspace == "Strategies & Factors":
+        s_tab1, s_tab2, s_tab3 = st.tabs(["Factor Backtest", "Style Regression & Kelly", "Factor Rank IC"])
+        with s_tab1:
+            _render_backtest_tab(strategy_results, primary_strategy)
+        with s_tab2:
+            _render_style_and_kelly_tab(
+                stock_prices=stock_prices,
+                benchmark_prices=benchmark_prices,
+                fundamentals=fundamentals,
+                primary_backtest=primary_res,
+                max_weight=max_weight,
+                risk_free_rate=risk_free_rate,
+            )
+        with s_tab3:
+            _render_factor_ic_tab(stock_prices=stock_prices, fundamentals=fundamentals)
+    elif active_workspace == "Portfolio Lab":
+        p_tab1, p_tab2, p_tab3 = st.tabs(["Markowitz & Walk-Forward", "Black-Litterman Views", "HRP & Random Matrix"])
+        with p_tab1:
+            live_opt_weights = _render_optimizer_tab(
+                stock_prices=stock_prices,
+                benchmark_prices=benchmark_prices,
+                max_weight=max_weight,
+                risk_free_rate=risk_free_rate,
+                use_ledoit_wolf=use_ledoit_wolf,
+                base_cfg=base_cfg,
+            )
+        with p_tab2:
+            _render_black_litterman_tab(
+                stock_prices=stock_prices,
+                benchmark_prices=benchmark_prices,
+                latest_snapshot=primary_res.latest_factor_snapshot,
+                max_weight=max_weight,
+                risk_free_rate=risk_free_rate,
+                use_ledoit_wolf=use_ledoit_wolf,
+            )
+        with p_tab3:
+            _render_hrp_rmt_tab(
+                stock_prices=stock_prices,
+                optimized_weights=live_opt_weights,
+                max_weight=max_weight,
+                risk_free_rate=risk_free_rate,
+            )
+    elif active_workspace == "Risk & Derivatives":
+        r_tab1, r_tab2 = st.tabs(["Tail Risk, Student-t VaR & Stress", "Pairs Trading & Options Hedge"])
+        with r_tab1:
+            _render_risk_tab(
+                stock_prices=stock_prices,
+                benchmark_prices=benchmark_prices,
+                optimized_weights=base_optimized_weights,
+                primary_backtest=primary_res,
+                horizon_days=int(horizon_days),
+                n_simulations=int(n_simulations),
+                student_t_df=float(student_t_df),
+            )
+        with r_tab2:
+            _render_pairs_and_options_tab(
+                stock_prices=stock_prices,
+                benchmark_prices=benchmark_prices,
+                primary_backtest=primary_res,
+                risk_free_rate=risk_free_rate,
+                cost_model=cost_model,
+            )
+    else:
+        t_tab1, t_tab2, t_tab3 = st.tabs(["7Y Stock Trend Lab", "Attribution & ₹ Trade Desk", "Audit & Indian Costs"])
+        with t_tab1:
+            _render_stochastic_trend_tab(stock_prices=stock_prices)
+        with t_tab2:
+            _render_attribution_and_blotter_tab(
+                stock_prices=stock_prices,
+                benchmark_prices=benchmark_prices,
+                optimized_weights=base_optimized_weights,
+                primary_backtest=primary_res,
+                risk_free_rate=risk_free_rate,
+                cost_model=cost_model,
+            )
+        with t_tab3:
+            _render_audit_tab(stock_prices, status_df, cost_model)
 
 
 if __name__ == "__main__":
