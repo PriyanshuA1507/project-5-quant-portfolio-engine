@@ -9,3 +9,5 @@ data/*.parquet
 !data/nse_fundamentals_snapshot.parquet
 .DS_Store
 .env
+frontend/node_modules/
+frontend/dist/

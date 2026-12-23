@@ -37,7 +37,16 @@ flowchart LR
 ```text
 project-5-quant-portfolio-engine/
 ├── api/
-│   └── main.py                 # Production FastAPI REST API with OpenAPI/Swagger schemas
+│   └── main.py                 # Production FastAPI REST API + SPA static host & OpenAPI/Swagger
+├── frontend/
+│   ├── index.html              # React + Vite full-stack QuantPulse Studio web app
+│   ├── package.json
+│   └── src/
+│       ├── App.jsx             # Midnight-violet glassmorphism 5-workspace React dashboard
+│       ├── api/client.js       # FastAPI dashboard & PDF factsheet client
+│       ├── components/         # Sidebar controls, ⌘K TopBar, HeroBanner & Market Pulse strip
+│       ├── styles/theme.css    # Custom midnight-indigo/violet design system
+│       └── views/              # Overview, Strategies, Portfolio Lab, Risk/Derivatives & Stock/Trade Desk
 ├── app/
 │   ├── streamlit_app.py        # Interactive 5-workspace Plotly & Streamlit dashboard
 │   └── ui_theme.py             # Dark fintech CSS design system, KPI cards & Plotly theme
@@ -179,11 +188,15 @@ pip install -r requirements.txt
 # Run the quantitative verification & unit test suite
 pytest
 
-# Launch the interactive 12-tab Streamlit dashboard
-streamlit run app/streamlit_app.py
+# Build & serve the React + FastAPI Full-Stack QuantPulse Studio (http://127.0.0.1:8000)
+cd frontend && npm install && npm run build && cd ..
+uvicorn api.main:app --host 127.0.0.1 --port 8000
 
-# Launch the FastAPI REST backend with interactive Swagger docs (/docs)
-uvicorn api.main:app --host 127.0.0.1 --port 8000 --reload
+# Or run React dev server with hot reload (http://127.0.0.1:5173)
+cd frontend && npm run dev
+
+# Or launch the alternative Streamlit dashboard (http://127.0.0.1:8501)
+streamlit run app/streamlit_app.py
 ```
 
 ### Automated Verification Checklist (`pytest`)

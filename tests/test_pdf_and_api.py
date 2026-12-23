@@ -88,3 +88,27 @@ def test_fastapi_endpoints_return_valid_schemas() -> None:
     v_body = r_var.json()
     assert v_body["var_99"] >= v_body["var_95"]
     assert v_body["cvar_99"] >= v_body["var_99"]
+
+    r_overview = client.post(
+        "/api/v1/dashboard/overview",
+        json={
+            "tickers": ["HDFCBANK.NS", "ICICIBANK.NS", "RELIANCE.NS", "TCS.NS", "INFY.NS", "ITC.NS"],
+            "years": 5,
+            "n_simulations": 1000,
+        },
+    )
+    assert r_overview.status_code == 200
+    ov = r_overview.json()
+    assert len(ov["pulse"]) == 4
+    assert len(ov["cumulative_series"]) > 20
+    assert ov["kpis"]["net_cagr"] is not None
+
+    r_pdf = client.post(
+        "/api/v1/report/factsheet-pdf",
+        json={
+            "tickers": ["HDFCBANK.NS", "ICICIBANK.NS", "RELIANCE.NS", "TCS.NS", "INFY.NS", "ITC.NS"],
+            "years": 5,
+        },
+    )
+    assert r_pdf.status_code == 200
+    assert r_pdf.content.startswith(b"%PDF-")
