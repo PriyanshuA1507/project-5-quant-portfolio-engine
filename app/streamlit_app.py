@@ -32,6 +32,11 @@ from app.ui_theme import (
     render_section_header,
     render_stock_header_card,
 )
+from src.attribution import (
+    compute_brinson_attribution,
+    compute_newey_west_alpha_test,
+    generate_inr_trade_blotter,
+)
 from src.backtester import (
     BacktestConfig,
     IndianTransactionCostModel,
@@ -2078,6 +2083,247 @@ def _render_factor_ic_tab(
             st.plotly_chart(cum_fig, width="stretch", theme=None)
 
 
+def _render_attribution_and_blotter_tab(
+    stock_prices: pd.DataFrame,
+    benchmark_prices: pd.Series,
+    optimized_weights: dict[str, pd.Series],
+    primary_backtest,
+    risk_free_rate: float,
+    cost_model: IndianTransactionCostModel,
+) -> None:
+    portfolio_options: dict[str, pd.Series] = {
+        "Latest Factor Strategy Holdings": primary_backtest.weights_history.iloc[-1],
+        **optimized_weights,
+    }
+    top_l, top_m, top_r = st.columns([1.4, 1.0, 1.0])
+    chosen_model = top_l.selectbox(
+        "Select Portfolio Model for Attribution & ₹ Order Execution",
+        options=list(portfolio_options.keys()),
+        index=0,
+    )
+    attr_horizon = top_m.selectbox(
+        "Brinson Attribution Window",
+        options=[63, 126, 252, 756],
+        format_func=lambda d: {63: "3 Months (63D)", 126: "6 Months (126D)", 252: "1 Year (252D)", 756: "3 Years (756D)"}[d],
+        index=2,
+    )
+    capital_inr = top_r.number_input(
+        "Capital to Deploy (₹)",
+        min_value=50_000.0,
+        max_value=100_000_000.0,
+        value=1_000_000.0,
+        step=50_000.0,
+    )
+
+    chosen_weights = portfolio_options[chosen_model].reindex(stock_prices.columns).fillna(0.0)
+    asset_returns = stock_prices.pct_change(fill_method=None).dropna(how="any")
+    if chosen_model == "Latest Factor Strategy Holdings":
+        model_returns = primary_backtest.net_returns
+    else:
+        w_norm = chosen_weights / max(float(chosen_weights.sum()), 1e-12)
+        model_returns = pd.Series(
+            asset_returns.to_numpy(dtype=float) @ w_norm.reindex(asset_returns.columns).fillna(0.0).to_numpy(dtype=float),
+            index=asset_returns.index,
+            name=chosen_model,
+        )
+
+    bench_ret = benchmark_prices.pct_change(fill_method=None).dropna() if not benchmark_prices.empty else pd.Series(dtype=float)
+    if not bench_ret.empty:
+        hac = compute_newey_west_alpha_test(model_returns, bench_ret, risk_free_rate=risk_free_rate)
+        sig_text = (
+            "statistically significant at the 95% confidence level (p < 0.05)"
+            if hac.is_significant_95
+            else (
+                "marginally significant at the 90% confidence level (p < 0.10)"
+                if hac.is_significant_90
+                else "not yet statistically distinguishable from market noise at 90% confidence"
+            )
+        )
+        render_insight_callout(
+            title=f"Statistical Alpha Audit (Newey-West HAC Test) — {chosen_model}",
+            body=(
+                f"Against Nifty 50 over {hac.observations:,} trading days, {chosen_model} generated an annualized CAPM Alpha of "
+                f"{hac.annualized_alpha:+.2%} with a Newey-West HAC t-statistic of {hac.hac_t_stat:+.2f} (p = {hac.p_value:.4f}, {hac.hac_lags} Bartlett lags). "
+                f"This excess return is {sig_text}, while market Beta explains {hac.r_squared:.1%} of daily return variance."
+            ),
+            tone="mint" if hac.is_significant_95 else ("amber" if hac.is_significant_90 else "indigo"),
+        )
+        render_kpi_grid(
+            [
+                KPICardData(
+                    label="Annualized CAPM Alpha",
+                    value=_format_pct(hac.annualized_alpha, signed=True),
+                    delta="95% Sig" if hac.is_significant_95 else ("90% Sig" if hac.is_significant_90 else "Not Sig"),
+                    delta_tone="pos" if hac.is_significant_95 else "neutral",
+                    subtitle="Risk-adjusted annual excess return unexplained by Nifty 50 Beta.",
+                ),
+                KPICardData(
+                    label="Newey-West HAC t-Stat",
+                    value=f"{hac.hac_t_stat:+.2f}",
+                    delta=f"p = {hac.p_value:.4f}",
+                    delta_tone="pos" if hac.hac_t_stat >= 1.96 else "neutral",
+                    subtitle="Autocorrelation- & heteroskedasticity-robust statistical significance.",
+                ),
+                KPICardData(
+                    label="Market Beta & R²",
+                    value=_format_num(hac.beta),
+                    delta=f"R² {hac.r_squared:.1%}",
+                    delta_tone="neutral",
+                    subtitle="Sensitivity to Nifty 50 and fraction of variance explained by market.",
+                ),
+            ]
+        )
+
+    render_section_header(
+        "Brinson-Hood-Beebower (BHB) Sector Performance Attribution",
+        "Decomposes active return versus the Equal-Weight NSE Universe into Sector Allocation (sector timing), Stock Selection (stock picking), and Interaction.",
+    )
+    bhb = compute_brinson_attribution(
+        prices=stock_prices,
+        portfolio_weights=chosen_weights,
+        lookback_days=int(attr_horizon),
+    )
+    render_kpi_grid(
+        [
+            KPICardData(
+                label="Total Active Return",
+                value=_format_pct(bhb.total_active_return, signed=True),
+                delta=f"Port {_format_pct(bhb.portfolio_return, True)}",
+                delta_tone="pos" if bhb.total_active_return >= 0.0 else "neg",
+                subtitle=f"Portfolio minus Equal-Weight NSE Universe ({_format_pct(bhb.benchmark_return, True)}).",
+            ),
+            KPICardData(
+                label="Sector Allocation Effect",
+                value=_format_pct(bhb.total_allocation_effect, signed=True),
+                delta_tone="pos" if bhb.total_allocation_effect >= 0.0 else "neg",
+                subtitle="Value added by overweighting stronger Indian sectors.",
+            ),
+            KPICardData(
+                label="Stock Selection Effect",
+                value=_format_pct(bhb.total_selection_effect, signed=True),
+                delta_tone="pos" if bhb.total_selection_effect >= 0.0 else "neg",
+                subtitle="Value added by picking winners within each sector.",
+            ),
+            KPICardData(
+                label="Interaction & Audit Check",
+                value=_format_pct(bhb.total_interaction_effect, signed=True),
+                delta=f"Err {bhb.reconciliation_error:.1e}",
+                delta_tone="pos" if bhb.reconciliation_error < 1e-9 else "neg",
+                subtitle="Exact accounting identity: Allocation + Selection + Interaction = Active Return.",
+            ),
+        ]
+    )
+
+    bhb_plot = bhb.sector_table[["Sector", "Allocation Effect", "Selection Effect", "Interaction Effect"]].copy()
+    for col in ("Allocation Effect", "Selection Effect", "Interaction Effect"):
+        bhb_plot[col] *= 100.0
+    bhb_melted = bhb_plot.melt(id_vars="Sector", var_name="Attribution", value_name="Contribution (%)")
+    bhb_fig = px.bar(
+        bhb_melted,
+        x="Sector",
+        y="Contribution (%)",
+        color="Attribution",
+        barmode="relative",
+        color_discrete_sequence=[GROWW_INDIGO, GROWW_MINT, GROWW_AMBER],
+    )
+    apply_groww_plotly_theme(
+        bhb_fig,
+        title="Brinson Sector Attribution Breakdown (%)",
+        xaxis_title="NSE Sector",
+        yaxis_title="Active Return Contribution (%)",
+        height=390,
+    )
+    st.plotly_chart(bhb_fig, width="stretch", theme=None)
+
+    st.dataframe(
+        _safe_style_table(
+            bhb.sector_table,
+            {
+                "Portfolio Weight": "{:.1%}",
+                "Benchmark Weight": "{:.1%}",
+                "Active Weight": "{:+.1%}",
+                "Portfolio Sector Return": "{:+.2%}",
+                "Benchmark Sector Return": "{:+.2%}",
+                "Allocation Effect": "{:+.2%}",
+                "Selection Effect": "{:+.2%}",
+                "Interaction Effect": "{:+.2%}",
+                "Total Active Effect": "{:+.2%}",
+            },
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+
+    st.divider()
+    render_section_header(
+        f"Groww-Style ₹ Capital Allocator & NSE Order Blotter ({chosen_model})",
+        "Converts abstract portfolio weights into exact integer NSE share quantities, residual cash buffer, and statutory Indian brokerage/STT/stamp duty in ₹.",
+    )
+    latest_prices = stock_prices.ffill().iloc[-1]
+    blotter = generate_inr_trade_blotter(
+        latest_prices=latest_prices,
+        target_weights=chosen_weights,
+        total_capital=float(capital_inr),
+        cost_model=cost_model,
+    )
+    render_kpi_grid(
+        [
+            KPICardData(
+                label="Capital Deployed",
+                value=f"₹{blotter.invested_capital:,.0f}",
+                delta=f"{blotter.deployment_ratio * 100.0:.1f}% Invested",
+                delta_tone="pos",
+                subtitle=f"Across {blotter.active_positions} active NSE equity positions.",
+            ),
+            KPICardData(
+                label="Uninvested Cash Buffer",
+                value=f"₹{blotter.residual_cash:,.0f}",
+                delta_tone="neutral",
+                subtitle="Leftover cash after whole-share NSE lot rounding.",
+            ),
+            KPICardData(
+                label="Est. Total Entry Cost",
+                value=f"₹{blotter.estimated_total_costs:,.0f}",
+                delta=f"{(blotter.estimated_total_costs / max(blotter.invested_capital, 1.0)) * 10000.0:.1f} bps",
+                delta_tone="neg",
+                subtitle=f"STT ₹{blotter.estimated_stt:,.0f} · Brok ₹{blotter.estimated_brokerage:,.0f} · Slip ₹{blotter.estimated_slippage:,.0f}",
+            ),
+        ]
+    )
+    if not blotter.orders_table.empty:
+        st.dataframe(
+            _safe_style_table(
+                blotter.orders_table,
+                {
+                    "LTP (₹)": "₹{:,.2f}",
+                    "Target Weight": "{:.2%}",
+                    "Qty (Shares)": "{:,.0f}",
+                    "Order Value (₹)": "₹{:,.2f}",
+                    "Actual Weight": "{:.2%}",
+                    "Weight Drift": "{:+.2%}",
+                    "Est. Taxes & Slippage (₹)": "₹{:,.2f}",
+                },
+            ),
+            width="stretch",
+            hide_index=True,
+        )
+        st.download_button(
+            label=f"Export NSE Order Blotter — ₹{capital_inr:,.0f} (CSV)",
+            data=blotter.orders_table.to_csv(index=False).encode("utf-8"),
+            file_name=f"nse_order_blotter_{int(capital_inr)}.csv",
+            mime="text/csv",
+        )
+
+    render_glossary_expander(
+        "Plain-English Guide — Brinson Attribution & Newey-West HAC Alpha",
+        [
+            ("Brinson-Hood-Beebower Attribution", "The global institutional standard (CFA Level 3) for proving whether a fund manager earned excess returns by picking the right sectors (Allocation) or picking better stocks within each sector (Selection)."),
+            ("Newey-West HAC t-Statistic", "Tests whether positive CAPM Alpha is real skill or statistical luck, adjusting standard errors for volatility clustering and serial correlation in daily stock returns. Above +1.96 means 95% statistical confidence."),
+            ("Whole-Share ₹ Order Blotter", "Translates continuous optimizer weights into real executable integer NSE share quantities, showing exact residual cash and itemized Indian statutory transaction fees."),
+        ],
+    )
+
+
 def _render_audit_tab(
     stock_prices: pd.DataFrame,
     status_df: pd.DataFrame,
@@ -2326,7 +2572,7 @@ def main() -> None:
     if pulse_items:
         render_market_pulse_strip(pulse_items)
 
-    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs(
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs(
         [
             "Factor Backtest",
             "Markowitz & Walk-Forward",
@@ -2334,6 +2580,7 @@ def main() -> None:
             "HRP & RMT",
             "Tail Risk & Stress",
             "Stock Trend Lab",
+            "Attribution & ₹ Desk",
             "Factor Rank IC",
             "Audit & Costs",
         ]
@@ -2381,8 +2628,17 @@ def main() -> None:
     with tab6:
         _render_stochastic_trend_tab(stock_prices=stock_prices)
     with tab7:
-        _render_factor_ic_tab(stock_prices=stock_prices, fundamentals=fundamentals)
+        _render_attribution_and_blotter_tab(
+            stock_prices=stock_prices,
+            benchmark_prices=benchmark_prices,
+            optimized_weights=optimized_weights,
+            primary_backtest=primary_res,
+            risk_free_rate=risk_free_rate,
+            cost_model=cost_model,
+        )
     with tab8:
+        _render_factor_ic_tab(stock_prices=stock_prices, fundamentals=fundamentals)
+    with tab9:
         _render_audit_tab(stock_prices, status_df, cost_model)
 
 

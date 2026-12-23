@@ -37,7 +37,8 @@ flowchart LR
 ```text
 project-5-quant-portfolio-engine/
 ├── app/
-│   └── streamlit_app.py        # Interactive 8-tab Plotly & Streamlit dashboard
+│   ├── streamlit_app.py        # Interactive 9-tab Groww-inspired Plotly & Streamlit dashboard
+│   └── ui_theme.py             # Groww dark fintech CSS design system, KPI cards & Plotly theme
 ├── src/
 │   ├── __init__.py
 │   ├── data_loader.py          # NSE .NS / ^NSEI ingestion, SQLite cache, income_stmt/balance_sheet fundamentals, audit
@@ -47,8 +48,10 @@ project-5-quant-portfolio-engine/
 │   ├── black_litterman.py      # Bayesian Black-Litterman equilibrium prior, absolute/relative & factor-implied views
 │   ├── hrp_allocator.py        # Marchenko-Pastur Random Matrix Theory denoising & López de Prado HRP allocator
 │   ├── stochastic_analytics.py # GARCH(1,1) MLE, Hurst R/S, Variance Ratios, Ornstein-Uhlenbeck, Kalman Filter & EM Regimes
+│   ├── attribution.py          # Brinson-Hood-Beebower sector attribution, Newey-West HAC alpha t-stat & ₹ order blotter
 │   └── risk_analytics.py       # Drawdowns, Monthly Matrix, Stress Replay, Gaussian & Student-t Cholesky MC VaR/CVaR
 ├── tests/
+│   ├── test_attribution.py     # Exact BHB reconciliation, Newey-West HAC alpha significance & ₹ capital conservation tests
 │   ├── test_backtester.py      # Look-ahead bias invariance, vol targeting, Rank IC, transaction cost drag tests
 │   ├── test_black_litterman.py # Zero-views prior identity, confidence monotonicity, relative tilt & PD covariance tests
 │   ├── test_data_loader.py     # Ticker normalization, MultiIndex extraction, SQLite round-trip & corporate action tests
@@ -111,7 +114,12 @@ Solved via `scipy.optimize.minimize` (SLSQP) with long-only (`>= 0`), full-inves
 - **Ornstein-Uhlenbeck & 2-State Kalman Filter:** Fits continuous-time OU mean-reversion speed ($\theta$) and half-life on detrended log prices alongside a discrete Kalman Filter extracting denoised price trends and time-varying annualized drift over 7 years.
 - **EM Volatility Regime Switching:** Fits a 2-state Gaussian Mixture via Expectation-Maximization on rolling log-volatility to estimate daily High-Volatility Stress probabilities and empirical Markov regime transition matrices.
 
-### 8. Tail-Risk, Factor Efficacy & Stress Testing (`src/risk_analytics.py`, `src/factor_engine.py`)
+### 8. Performance Attribution, HAC Alpha & ₹ Execution Blotter (`src/attribution.py`)
+- **Brinson-Hood-Beebower (BHB) Sector Attribution:** Decomposes active return over the equal-weight NSE universe into exact *Sector Allocation*, *Stock Selection*, and *Interaction* effects with zero reconciliation error.
+- **Newey-West HAC Statistical Alpha Test:** Computes CAPM Alpha, Beta, $R^2$, and Bartlett-kernel HAC t-statistics / p-values robust to volatility clustering and autocorrelation.
+- **Indian ₹ Capital Allocator & Order Blotter:** Converts continuous model weights into executable integer NSE share quantities, residual cash buffer, and itemized Indian brokerage, STT, stamp duty, and slippage in ₹.
+
+### 9. Tail-Risk, Factor Efficacy & Stress Testing (`src/risk_analytics.py`, `src/factor_engine.py`)
 - **Performance & Diagnostics:** CAGR, Volatility, Sharpe, Sortino, Calmar, Max Drawdown & Recovery Days, Monthly Return Heatmap (Year × Month + YTD), Rolling 126-day Beta, Alpha, Tracking Error, Information Ratio, and exportable CSV / Markdown tear sheets.
 - **Factor Efficacy (Rank IC & ICIR):** Evaluates causal Spearman Rank Information Coefficient and ICIR across 21D and 63D forward horizons.
 - **VaR & CVaR at 95% and 99%:** Historical empirical, Parametric Gaussian, **Gaussian Cholesky Monte Carlo**, and **Fat-Tail Multivariate Student-t Cholesky Monte Carlo** (configurable degrees of freedom) to capture equity crash-regime tail risk.
