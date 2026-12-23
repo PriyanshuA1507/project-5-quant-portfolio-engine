@@ -288,19 +288,26 @@ def apply_groww_plotly_theme(
     show_range_selector: bool = False,
     is_cartesian: bool = True,
 ) -> go.Figure:
+    top_margin = 96 if (is_cartesian and show_range_selector) else 64
+    bottom_margin = 96 if is_cartesian else 64
+    adjusted_height = height + (46 if (is_cartesian and show_range_selector) else 32)
+    legend_y = -0.26 if (is_cartesian and xaxis_title) else (-0.18 if is_cartesian else -0.08)
+
     layout_kwargs: dict[str, object] = {
         "title": {
             "text": title,
-            "font": {"family": "Plus Jakarta Sans, sans-serif", "size": 15, "color": GROWW_TEXT},
-            "x": 0.01,
+            "font": {"family": "Plus Jakarta Sans, sans-serif", "size": 14, "color": GROWW_TEXT},
+            "x": 0.015,
             "xanchor": "left",
+            "y": 0.97,
+            "yanchor": "top",
         },
         "paper_bgcolor": GROWW_CARD,
         "plot_bgcolor": GROWW_CARD,
         "font": {"family": "Plus Jakarta Sans, sans-serif", "color": GROWW_MUTED, "size": 12},
         "colorway": list(GROWW_COLORWAY),
-        "height": height,
-        "margin": {"l": 50, "r": 24, "t": 62, "b": 46},
+        "height": adjusted_height,
+        "margin": {"l": 56, "r": 24, "t": top_margin, "b": bottom_margin},
         "hovermode": "x unified" if is_cartesian else "closest",
         "hoverlabel": {
             "bgcolor": "#111418",
@@ -308,35 +315,42 @@ def apply_groww_plotly_theme(
             "font": {"family": "JetBrains Mono, monospace", "size": 12, "color": GROWW_TEXT},
         },
         "legend": {
+            "title": {"text": ""},
             "orientation": "h",
-            "yanchor": "bottom",
-            "y": 1.02,
-            "xanchor": "right",
-            "x": 1.0,
+            "yanchor": "top",
+            "y": legend_y,
+            "xanchor": "center",
+            "x": 0.5,
             "bgcolor": "rgba(0,0,0,0)",
             "font": {"size": 11, "color": "#CFD6E0"},
         },
     }
     if is_cartesian:
         layout_kwargs["xaxis"] = {
-            "title": xaxis_title,
+            "title": {"text": xaxis_title, "standoff": 10},
             "showgrid": False,
             "zeroline": False,
             "linecolor": GROWW_BORDER,
             "tickfont": {"color": GROWW_MUTED},
+            "automargin": True,
         }
         layout_kwargs["yaxis"] = {
-            "title": yaxis_title,
+            "title": {"text": yaxis_title, "standoff": 10},
             "showgrid": True,
             "gridcolor": "#242A32",
             "zeroline": False,
             "linecolor": GROWW_BORDER,
             "tickfont": {"color": GROWW_MUTED},
+            "automargin": True,
         }
     fig.update_layout(**layout_kwargs)
     if is_cartesian and show_range_selector:
         fig.update_xaxes(
             rangeselector={
+                "y": 1.04,
+                "yanchor": "bottom",
+                "x": 0.0,
+                "xanchor": "left",
                 "bgcolor": "#22272E",
                 "activecolor": GROWW_MINT,
                 "font": {"color": GROWW_TEXT, "size": 11},

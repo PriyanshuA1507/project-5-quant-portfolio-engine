@@ -1054,7 +1054,7 @@ def _render_black_litterman_tab(
         )
         apply_groww_plotly_theme(
             ret_fig,
-            title="Market Equilibrium Prior vs. Bayesian Posterior Return (%)",
+            title="Equilibrium Prior vs. Posterior Return (%)",
             xaxis_title="Stock",
             yaxis_title="Expected Return (%)",
             height=410,
@@ -1075,7 +1075,7 @@ def _render_black_litterman_tab(
         tilt_fig.add_vline(x=0.0, line_color="#64748B", line_width=1)
         apply_groww_plotly_theme(
             tilt_fig,
-            title="Active Portfolio Tilts vs. Baseline (Green = Overweight, Coral = Underweight)",
+            title="Active Portfolio Tilts vs. Prior (pp)",
             xaxis_title="Weight Tilt (Percentage Points)",
             height=410,
         )
@@ -1251,7 +1251,7 @@ def _render_hrp_rmt_tab(
             )
             apply_groww_plotly_theme(
                 mp_fig,
-                title="Noise Eigenvalue Bulk vs. Theoretical Marchenko-Pastur Density",
+                title="Noise Bulk vs. Marchenko-Pastur PDF",
                 xaxis_title="Eigenvalue (λ)",
                 yaxis_title="Density",
                 height=310,
@@ -1271,7 +1271,7 @@ def _render_hrp_rmt_tab(
         )
         apply_groww_plotly_theme(
             qd_fig,
-            title=f"Quasi-Diagonalized NSE Sector Clusters ({linkage_method.title()} Linkage)",
+            title=f"Quasi-Diagonal NSE Clusters ({linkage_method.title()})",
             height=685,
         )
         qd_fig.update_layout(hovermode="closest")
@@ -1481,7 +1481,8 @@ def _render_risk_tab(
         line_dash="dash",
         line_color=GROWW_SKY,
         annotation_text=f"Gauss 99% CVaR: -{mc_gauss.cvar_99:.2%}",
-        annotation_position="top left",
+        annotation_position="top right",
+        annotation_bgcolor="#121417",
     )
     hist_fig.add_vline(
         x=-mc_t.cvar_99 * 100.0,
@@ -1489,7 +1490,9 @@ def _render_risk_tab(
         line_dash="solid",
         line_color=GROWW_CORAL,
         annotation_text=f"Student-t 99% CVaR: -{mc_t.cvar_99:.2%}",
-        annotation_position="bottom left",
+        annotation_position="top left",
+        annotation_yshift=-26,
+        annotation_bgcolor="#121417",
     )
     apply_groww_plotly_theme(
         hist_fig,
@@ -1576,7 +1579,7 @@ def _render_risk_tab(
             beta_fig.add_hline(y=1.0, line_dash="dash", line_color="#64748B")
             apply_groww_plotly_theme(
                 beta_fig,
-                title="126-Day Rolling Market Sensitivity (Beta vs. Nifty 50)",
+                title="126-Day Rolling Beta vs. Nifty 50",
                 xaxis_title="Date",
                 yaxis_title="Beta",
                 height=340,
@@ -1830,7 +1833,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
 
     apply_groww_plotly_theme(
         price_fig,
-        title=f"{selected_ticker.replace('.NS', '')} — 7-Year Historical Price, Kalman Trend & Stress Regimes (Coral Shaded)",
+        title=f"{selected_ticker.replace('.NS', '')} — 7Y Price, Kalman Trend & Stress Regimes",
         xaxis_title="Date",
         yaxis_title="Adjusted Price (₹)",
         height=460,
@@ -1860,7 +1863,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
         )
         apply_groww_plotly_theme(
             garch_fig,
-            title=f"GARCH(1,1) Conditional Volatility History (α={prof.garch.alpha:.3f}, β={prof.garch.beta:.3f})",
+            title=f"GARCH(1,1) Volatility (α={prof.garch.alpha:.2f}, β={prof.garch.beta:.2f})",
             xaxis_title="Date",
             yaxis_title="Annualized Volatility (%)",
             height=350,
@@ -1887,7 +1890,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
         )
         apply_groww_plotly_theme(
             fcast_fig,
-            title="21-Trading-Day Forward Volatility Forecast Term Structure",
+            title="21-Day GARCH Volatility Forecast (%)",
             xaxis_title="Trading Days Ahead",
             yaxis_title="Forecast Volatility (%)",
             height=350,
@@ -1911,7 +1914,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
         drift_fig.add_hline(y=0.0, line_dash="dash", line_color="#64748B")
         apply_groww_plotly_theme(
             drift_fig,
-            title="Kalman Filter Time-Varying Annualized Growth Rate (%)",
+            title="Kalman Time-Varying Annual Drift (%)",
             xaxis_title="Date",
             yaxis_title="Instantaneous Drift (%)",
             height=340,
@@ -1953,7 +1956,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
         )
         apply_groww_plotly_theme(
             hurst_fig,
-            title=f"Fractal Scaling Plot — Rescaled Range (R/S) | VR(5D)={prof.hurst.variance_ratio_5d:.2f}",
+            title=f"Rescaled Range (R/S) | VR(5D)={prof.hurst.variance_ratio_5d:.2f}",
             xaxis_title="log(Lag Window)",
             yaxis_title="log(R/S Statistic)",
             height=340,
