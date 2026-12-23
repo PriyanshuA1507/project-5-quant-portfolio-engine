@@ -28,13 +28,15 @@ from src.data_loader import (
     default_date_window,
     normalize_ticker,
 )
-from src.factor_engine import FactorWeights
+from src.factor_engine import FactorWeights, compute_factor_ic_report
 from src.optimizer import OptimizationConstraints, compute_efficient_frontier
 from src.risk_analytics import (
     compute_diversification_metrics,
     compute_drawdown_metrics,
+    compute_historical_stress_tests,
     compute_historical_var_cvar,
     compute_monte_carlo_var_cvar,
+    compute_monthly_return_matrix,
     compute_parametric_var_cvar,
     compute_rolling_beta,
     compute_rolling_volatility,
@@ -49,6 +51,9 @@ STRATEGY_LABELS: dict[str, str] = {
     "value": "Value (Earnings Yield)",
     "quality": "Quality (ROE)",
     "equal_weight": "Equal Weight Universe",
+    "walk_forward_min_variance": "Walk-Forward Min Variance",
+    "walk_forward_risk_parity": "Walk-Forward Risk Parity",
+    "walk_forward_max_sharpe": "Walk-Forward Max Sharpe",
 }
 
 
@@ -136,6 +141,52 @@ def _build_strategy_summary_table(results: dict, bench_summary) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _dataframe_to_markdown(df: pd.DataFrame) -> str:
+    headers = [str(col) for col in df.columns]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for _, row in df.iterrows():
+        cells: list[str] = []
+        for col, val in row.items():
+            if isinstance(val, (float, np.floating)):
+                if pd.isna(val):
+                    cells.append("N/A")
+                elif any(token in str(col) for token in ("CAGR", "Drag", "Volatility", "Drawdown", "Turnover")):
+                    cells.append(f"{float(val):.2%}")
+                else:
+                    cells.append(f"{float(val):.2f}")
+            else:
+                cells.append(str(val))
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def _build_markdown_tearsheet(primary_label: str, primary, summary_df: pd.DataFrame) -> str:
+    ns = primary.net_summary
+    gs = primary.gross_summary
+    lines = [
+        f"# NSE Quantitative Portfolio Tear Sheet — {primary_label}",
+        "",
+        f"- **Backtest Period:** {primary.net_returns.index.min().date()} to {primary.net_returns.index.max().date()}",
+        f"- **Net CAGR:** {ns.cagr:.2%} (Gross CAGR: {gs.cagr:.2%})",
+        f"- **Annualized Volatility:** {ns.annualized_volatility:.2%}",
+        f"- **Sharpe Ratio:** {ns.sharpe_ratio:.2f} | **Sortino Ratio:** {ns.sortino_ratio:.2f} | **Calmar Ratio:** {ns.calmar_ratio:.2f}",
+        f"- **Max Drawdown:** {ns.max_drawdown:.2%} | **Recovery Days:** {ns.recovery_days}",
+        f"- **Historical 1-Day VaR 95% / 99%:** {ns.var_95_hist:.2%} / {ns.var_99_hist:.2%}",
+        f"- **Average Equity Exposure:** {primary.equity_exposure_series.mean():.1%}",
+        "",
+        "## Strategy Comparison Summary",
+        "",
+        _dataframe_to_markdown(summary_df),
+        "",
+        "## Disclosure",
+        SURVIVORSHIP_BIAS_NOTICE,
+    ]
+    return "\n".join(lines)
+
+
 def _render_backtest_tab(
     results: dict,
     primary_strategy: str,
@@ -150,9 +201,9 @@ def _render_backtest_tab(
     col3.metric("Max Drawdown", _format_pct(net_s.max_drawdown), delta=f"Calmar {_format_num(net_s.calmar_ratio)}")
     col4.metric("Beta vs Nifty 50", _format_num(net_s.beta), delta=f"Alpha {_format_pct(net_s.alpha)}")
     col5.metric(
-        "Annual Cost Drag",
-        _format_pct(gross_s.cagr - net_s.cagr),
-        delta=f"Rebalances: {len(primary.rebalance_dates)}",
+        "Avg Equity Exposure",
+        _format_pct(float(primary.equity_exposure_series.mean())),
+        delta=f"Cost Drag: {_format_pct(gross_s.cagr - net_s.cagr)}",
     )
 
     eq_fig = go.Figure()
@@ -252,6 +303,41 @@ def _render_backtest_tab(
         )
         st.plotly_chart(cal_fig, width="stretch")
 
+    monthly_matrix = compute_monthly_return_matrix(primary.net_returns)
+    if not monthly_matrix.empty:
+        heat_fig = px.imshow(
+            monthly_matrix.to_numpy() * 100.0,
+            x=list(monthly_matrix.columns),
+            y=[str(yr) for yr in monthly_matrix.index],
+            color_continuous_scale="RdYlGn",
+            color_continuous_midpoint=0.0,
+            text_auto=".1f",
+            title=f"{STRATEGY_LABELS.get(primary_strategy, primary_strategy)} — Monthly & YTD Returns Heatmap (%)",
+            height=340,
+        )
+        heat_fig.update_layout(xaxis_title="Month", yaxis_title="Year")
+        st.plotly_chart(heat_fig, width="stretch")
+
+    if float(primary.equity_exposure_series.min()) < 0.999:
+        exp_fig = go.Figure()
+        exp_fig.add_trace(
+            go.Scatter(
+                x=primary.equity_exposure_series.index,
+                y=primary.equity_exposure_series.values * 100.0,
+                fill="tozeroy",
+                name="Equity Exposure (%)",
+                line={"color": "#22C55E"},
+            )
+        )
+        exp_fig.update_layout(
+            title="Causal Volatility-Targeting Dynamic Equity Exposure (%)",
+            xaxis_title="Date",
+            yaxis_title="Equity Allocation (%)",
+            yaxis_range=[0, 105],
+            height=290,
+        )
+        st.plotly_chart(exp_fig, width="stretch")
+
     st.subheader("Strategy Performance & Risk Comparison")
     summary_df = _build_strategy_summary_table(results, primary.benchmark_summary)
     st.dataframe(
@@ -273,6 +359,39 @@ def _render_backtest_tab(
         ),
         width="stretch",
         hide_index=True,
+    )
+
+    dl1, dl2 = st.columns(2)
+    export_returns = pd.DataFrame(
+        {
+            "gross_return": primary.gross_returns,
+            "net_return": primary.net_returns,
+            "net_equity_index": primary.net_equity_curve * 100.0,
+            "equity_exposure": primary.equity_exposure_series,
+            "turnover": primary.turnover_series,
+            "transaction_cost": primary.transaction_costs_series,
+        }
+    )
+    if primary.benchmark_returns is not None:
+        export_returns["nifty50_return"] = primary.benchmark_returns
+    dl1.download_button(
+        label="Download Backtest Daily Series (CSV)",
+        data=export_returns.to_csv().encode("utf-8"),
+        file_name=f"nse_{primary_strategy}_backtest.csv",
+        mime="text/csv",
+        width="stretch",
+    )
+    tearsheet_md = _build_markdown_tearsheet(
+        STRATEGY_LABELS.get(primary_strategy, primary_strategy),
+        primary,
+        summary_df,
+    )
+    dl2.download_button(
+        label="Download Executive Tear Sheet (Markdown)",
+        data=tearsheet_md.encode("utf-8"),
+        file_name=f"nse_{primary_strategy}_tearsheet.md",
+        mime="text/markdown",
+        width="stretch",
     )
 
     if primary.latest_factor_snapshot is not None:
@@ -303,8 +422,11 @@ def _render_backtest_tab(
 
 def _render_optimizer_tab(
     stock_prices: pd.DataFrame,
+    benchmark_prices: pd.Series,
     max_weight: float,
     risk_free_rate: float,
+    use_ledoit_wolf: bool,
+    base_cfg: BacktestConfig,
 ) -> dict[str, pd.Series]:
     returns = stock_prices.pct_change(fill_method=None).dropna(how="any")
     n_assets = returns.shape[1]
@@ -318,9 +440,16 @@ def _render_optimizer_tab(
         min_weight=0.0,
         max_weight=min(1.0, effective_cap),
         risk_free_rate=risk_free_rate,
-        covariance_shrinkage=0.05,
+        covariance_shrinkage=None if use_ledoit_wolf else 0.0,
     )
     ef = compute_efficient_frontier(returns=returns, constraints=constraints, n_points=35)
+
+    cov_label = (
+        f"Analytical Ledoit-Wolf Shrinkage (intensity = {ef.shrinkage_intensity:.3f})"
+        if use_ledoit_wolf
+        else "Unshrunk Sample Covariance"
+    )
+    st.caption(f"Covariance Estimator: **{cov_label}** | Single-Stock Cap: **{constraints.max_weight:.0%}**")
 
     ef_fig = go.Figure()
     if not ef.frontier_points.empty:
@@ -365,7 +494,7 @@ def _render_optimizer_tab(
         title="Markowitz Mean-Variance Efficient Frontier (Annualized)",
         xaxis_title="Annualized Volatility (%)",
         yaxis_title="Expected Annualized Return (%)",
-        height=470,
+        height=460,
         legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0.0},
     )
     st.plotly_chart(ef_fig, width="stretch")
@@ -446,6 +575,82 @@ def _render_optimizer_tab(
     )
     st.plotly_chart(rc_fig, width="stretch")
 
+    st.download_button(
+        label=f"Download {selected_name} Weights & Risk Contributions (CSV)",
+        data=compare_rc.to_csv(index=False).encode("utf-8"),
+        file_name=f"nse_{selected_name.lower().replace(' ', '_')}_weights.csv",
+        mime="text/csv",
+    )
+
+    st.divider()
+    st.subheader("Walk-Forward Out-of-Sample Optimizer Backtest")
+    st.caption(
+        "Re-estimates Ledoit-Wolf covariance and optimal weights strictly on trailing 252-day returns at each rebalance date (zero hindsight)."
+    )
+    wf_results = compare_strategies(
+        prices=stock_prices,
+        benchmark_prices=benchmark_prices if not benchmark_prices.empty else None,
+        strategies=(
+            "walk_forward_min_variance",
+            "walk_forward_risk_parity",
+            "walk_forward_max_sharpe",
+            "equal_weight",
+        ),
+        base_config=base_cfg,
+    )
+    wf_fig = go.Figure()
+    for key, res in wf_results.items():
+        wf_fig.add_trace(
+            go.Scatter(
+                x=res.net_equity_curve.index,
+                y=res.net_equity_curve * 100.0,
+                mode="lines",
+                name=STRATEGY_LABELS.get(key, key),
+                line={"width": 2.3},
+            )
+        )
+    bench_eq = wf_results["equal_weight"].benchmark_equity_curve
+    if bench_eq is not None:
+        wf_fig.add_trace(
+            go.Scatter(
+                x=bench_eq.index,
+                y=bench_eq * 100.0,
+                mode="lines",
+                name="Nifty 50 (^NSEI)",
+                line={"width": 2.3, "color": "#F59E0B", "dash": "dash"},
+            )
+        )
+    wf_fig.update_layout(
+        title="Out-of-Sample Walk-Forward Wealth Index (Net of Indian Tx Costs)",
+        xaxis_title="Date",
+        yaxis_title="Indexed Value (Base = 100)",
+        hovermode="x unified",
+        height=380,
+    )
+    st.plotly_chart(wf_fig, width="stretch")
+
+    wf_table = _build_strategy_summary_table(wf_results, wf_results["equal_weight"].benchmark_summary)
+    st.dataframe(
+        wf_table.style.format(
+            {
+                "Net CAGR": "{:.2%}",
+                "Gross CAGR": "{:.2%}",
+                "Cost Drag": "{:.2%}",
+                "Ann. Volatility": "{:.2%}",
+                "Sharpe Ratio": "{:.2f}",
+                "Sortino Ratio": "{:.2f}",
+                "Calmar Ratio": "{:.2f}",
+                "Max Drawdown": "{:.2%}",
+                "Beta vs Nifty 50": "{:.2f}",
+                "Info Ratio": "{:.2f}",
+                "Ann. Turnover": "{:.1%}",
+            },
+            na_rep="N/A",
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+
     return {name: obj.weights for name, obj in portfolios.items()}
 
 
@@ -456,10 +661,11 @@ def _render_risk_tab(
     primary_backtest,
     horizon_days: int,
     n_simulations: int,
+    student_t_df: float,
 ) -> None:
     asset_returns = stock_prices.pct_change(fill_method=None).dropna(how="any")
     target_choices = list(optimized_weights.keys()) + ["Latest Factor Strategy Holdings"]
-    selected_port = st.selectbox("Portfolio for Tail-Risk & Monte Carlo Stress Test", target_choices)
+    selected_port = st.selectbox("Portfolio for Tail-Risk, Student-t VaR & Stress Testing", target_choices)
     if selected_port == "Latest Factor Strategy Holdings":
         weights = primary_backtest.weights_history.iloc[-1].reindex(asset_returns.columns).fillna(0.0)
         port_returns = primary_backtest.net_returns
@@ -475,19 +681,29 @@ def _render_risk_tab(
     hist_99 = compute_historical_var_cvar(port_returns, confidence_level=0.99, horizon_days=horizon_days)
     param_95 = compute_parametric_var_cvar(port_returns, confidence_level=0.95, horizon_days=horizon_days)
     param_99 = compute_parametric_var_cvar(port_returns, confidence_level=0.99, horizon_days=horizon_days)
-    mc_res = compute_monte_carlo_var_cvar(
+    mc_gauss = compute_monte_carlo_var_cvar(
         asset_returns=asset_returns,
         weights=weights,
         horizon_days=horizon_days,
         n_simulations=n_simulations,
         seed=42,
+        distribution="gaussian",
+    )
+    mc_t = compute_monte_carlo_var_cvar(
+        asset_returns=asset_returns,
+        weights=weights,
+        horizon_days=horizon_days,
+        n_simulations=n_simulations,
+        seed=42,
+        distribution="student_t",
+        degrees_of_freedom=student_t_df,
     )
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric(f"MC VaR 95% ({horizon_days}D)", _format_pct(mc_res.var_95))
-    k2.metric(f"MC CVaR 95% ({horizon_days}D)", _format_pct(mc_res.cvar_95))
-    k3.metric(f"MC VaR 99% ({horizon_days}D)", _format_pct(mc_res.var_99))
-    k4.metric(f"MC CVaR 99% ({horizon_days}D)", _format_pct(mc_res.cvar_99))
+    k1.metric(f"Gaussian MC VaR 99% ({horizon_days}D)", _format_pct(mc_gauss.var_99))
+    k2.metric(f"Student-t MC VaR 99% (df={student_t_df:.0f})", _format_pct(mc_t.var_99))
+    k3.metric(f"Student-t MC CVaR 99%", _format_pct(mc_t.cvar_99))
+    k4.metric(f"Historical CVaR 99% ({horizon_days}D)", _format_pct(hist_99.cvar))
 
     var_table = pd.DataFrame(
         [
@@ -506,11 +722,18 @@ def _render_risk_tab(
                 "99% CVaR (ES)": param_99.cvar,
             },
             {
-                "Method": f"Cholesky Monte Carlo ({n_simulations:,} paths)",
-                "95% VaR": mc_res.var_95,
-                "95% CVaR (ES)": mc_res.cvar_95,
-                "99% VaR": mc_res.var_99,
-                "99% CVaR (ES)": mc_res.cvar_99,
+                "Method": f"Cholesky Monte Carlo — Gaussian ({n_simulations:,} paths)",
+                "95% VaR": mc_gauss.var_95,
+                "95% CVaR (ES)": mc_gauss.cvar_95,
+                "99% VaR": mc_gauss.var_99,
+                "99% CVaR (ES)": mc_gauss.cvar_99,
+            },
+            {
+                "Method": f"Cholesky Monte Carlo — Student-t df={student_t_df:.0f} ({n_simulations:,} paths)",
+                "95% VaR": mc_t.var_95,
+                "95% CVaR (ES)": mc_t.cvar_95,
+                "99% VaR": mc_t.var_99,
+                "99% CVaR (ES)": mc_t.cvar_99,
             },
         ]
     )
@@ -527,44 +750,102 @@ def _render_risk_tab(
         hide_index=True,
     )
 
-    sim_pct = mc_res.simulated_returns * 100.0
     hist_fig = go.Figure()
     hist_fig.add_trace(
         go.Histogram(
-            x=sim_pct,
+            x=mc_gauss.simulated_returns * 100.0,
             nbinsx=80,
-            name="Simulated Portfolio Returns",
+            name="Gaussian Cholesky Paths",
             marker_color="#3B82F6",
-            opacity=0.75,
+            opacity=0.55,
         )
     )
-    markers = [
-        (-mc_res.var_95 * 100.0, "95% VaR", "#F59E0B", "dash"),
-        (-mc_res.cvar_95 * 100.0, "95% CVaR", "#F97316", "dot"),
-        (-mc_res.var_99 * 100.0, "99% VaR", "#EF4444", "dash"),
-        (-mc_res.cvar_99 * 100.0, "99% CVaR", "#B91C1C", "solid"),
-    ]
-    for x_pos, label, color, dash in markers:
-        hist_fig.add_vline(
-            x=x_pos,
-            line_width=2,
-            line_dash=dash,
-            line_color=color,
-            annotation_text=f"{label}: {abs(x_pos):.2f}%",
-            annotation_position="top left",
+    hist_fig.add_trace(
+        go.Histogram(
+            x=mc_t.simulated_returns * 100.0,
+            nbinsx=80,
+            name=f"Fat-Tail Student-t (df={student_t_df:.0f}) Paths",
+            marker_color="#F97316",
+            opacity=0.45,
         )
+    )
+    hist_fig.add_vline(
+        x=-mc_gauss.cvar_99 * 100.0,
+        line_width=2,
+        line_dash="dash",
+        line_color="#60A5FA",
+        annotation_text=f"Gauss 99% CVaR: {mc_gauss.cvar_99:.2%}",
+        annotation_position="top left",
+    )
+    hist_fig.add_vline(
+        x=-mc_t.cvar_99 * 100.0,
+        line_width=2,
+        line_dash="solid",
+        line_color="#EF4444",
+        annotation_text=f"Student-t 99% CVaR: {mc_t.cvar_99:.2%}",
+        annotation_position="bottom left",
+    )
     hist_fig.update_layout(
-        title=f"Cholesky-Correlated Monte Carlo {horizon_days}-Day Return Distribution ({n_simulations:,} Paths)",
+        barmode="overlay",
+        title=f"Gaussian vs. Fat-Tail Student-t {horizon_days}-Day Return Distribution ({n_simulations:,} Paths)",
         xaxis_title=f"{horizon_days}-Day Portfolio Return (%)",
         yaxis_title="Simulation Frequency",
         height=420,
     )
     st.plotly_chart(hist_fig, width="stretch")
 
+    bench_ret = benchmark_prices.pct_change(fill_method=None).dropna() if not benchmark_prices.empty else None
+    stress_results = compute_historical_stress_tests(port_returns, benchmark_returns=bench_ret)
+    if stress_results:
+        st.subheader("Indian Market Historical Crisis Stress-Test Replay")
+        stress_df = pd.DataFrame(
+            [
+                {
+                    "Stress Regime": s.regime,
+                    "Window": f"{s.start_date} → {s.end_date}",
+                    "Trading Days": s.trading_days,
+                    "Portfolio Return": s.portfolio_return,
+                    "Nifty 50 Return": s.benchmark_return,
+                    "Relative Outperformance": s.relative_outperformance,
+                    "Intra-Regime Max DD": s.portfolio_max_drawdown,
+                }
+                for s in stress_results
+            ]
+        )
+        st.dataframe(
+            stress_df.style.format(
+                {
+                    "Portfolio Return": "{:+.2%}",
+                    "Nifty 50 Return": "{:+.2%}",
+                    "Relative Outperformance": "{:+.2%}",
+                    "Intra-Regime Max DD": "{:.2%}",
+                },
+                na_rep="N/A",
+            ),
+            width="stretch",
+            hide_index=True,
+        )
+        s_plot_df = pd.DataFrame(
+            {
+                "Regime": [s.regime for s in stress_results],
+                selected_port: [s.portfolio_return * 100.0 for s in stress_results],
+                "Nifty 50 (^NSEI)": [(s.benchmark_return or 0.0) * 100.0 for s in stress_results],
+            }
+        ).melt(id_vars="Regime", var_name="Series", value_name="Cumulative Return (%)")
+        stress_fig = px.bar(
+            s_plot_df,
+            x="Regime",
+            y="Cumulative Return (%)",
+            color="Series",
+            barmode="group",
+            title="Crisis Regime Replay — Portfolio vs. Nifty 50 (%)",
+            height=350,
+        )
+        st.plotly_chart(stress_fig, width="stretch")
+
     c_left, c_right = st.columns(2)
     with c_left:
-        if not benchmark_prices.empty:
-            bench_ret = benchmark_prices.pct_change(fill_method=None).dropna()
+        if bench_ret is not None:
             r_beta = compute_rolling_beta(port_returns, bench_ret, window=126)
             beta_fig = go.Figure()
             beta_fig.add_trace(
@@ -597,8 +878,8 @@ def _render_risk_tab(
                 line={"color": "#A855F7", "width": 2.2},
             )
         )
-        if not benchmark_prices.empty:
-            b_vol = compute_rolling_volatility(benchmark_prices.pct_change(fill_method=None).dropna(), window=63)
+        if bench_ret is not None:
+            b_vol = compute_rolling_volatility(bench_ret, window=63)
             vol_fig.add_trace(
                 go.Scatter(
                     x=b_vol.index,
@@ -629,6 +910,77 @@ def _render_risk_tab(
         height=520,
     )
     st.plotly_chart(corr_fig, width="stretch")
+
+
+def _render_factor_ic_tab(
+    stock_prices: pd.DataFrame,
+    fundamentals: pd.DataFrame,
+) -> None:
+    st.subheader("Cross-Sectional Factor Efficacy — Spearman Rank IC & ICIR")
+    st.caption(
+        "Evaluates predictive Spearman rank correlation between strictly causal factor z-scores at date t and subsequent forward stock returns over t → t+H."
+    )
+    fwd_horizon = st.radio(
+        "Forward Evaluation Horizon (Trading Days)",
+        options=[21, 63],
+        format_func=lambda d: "1-Month (21D)" if d == 21 else "1-Quarter (63D)",
+        horizontal=True,
+        index=1,
+    )
+    ic_report = compute_factor_ic_report(
+        prices=stock_prices,
+        fundamentals=fundamentals if not fundamentals.empty else None,
+        forward_days=int(fwd_horizon),
+        step_days=21,
+        lookback_days=252,
+    )
+    st.dataframe(
+        ic_report.summary.style.format(
+            {
+                "Mean Rank IC": "{:+.3f}",
+                "IC Std": "{:.3f}",
+                "ICIR": "{:+.2f}",
+                "Positive IC %": "{:.1%}",
+            },
+            na_rep="N/A",
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+
+    ic_bar = px.bar(
+        ic_report.summary,
+        x="Factor",
+        y="ICIR",
+        color="Mean Rank IC",
+        color_continuous_scale="RdYlGn",
+        color_continuous_midpoint=0.0,
+        title=f"Factor Information Coefficient Information Ratio (ICIR — {fwd_horizon}D Horizon)",
+        height=360,
+    )
+    st.plotly_chart(ic_bar, width="stretch")
+
+    if not ic_report.ic_timeseries.empty:
+        cum_ic = ic_report.ic_timeseries.fillna(0.0).cumsum()
+        cum_fig = go.Figure()
+        for col in cum_ic.columns:
+            cum_fig.add_trace(
+                go.Scatter(
+                    x=cum_ic.index,
+                    y=cum_ic[col],
+                    mode="lines",
+                    name=col.replace("_", " ").title(),
+                    line={"width": 2.8 if col == "composite" else 1.8},
+                )
+            )
+        cum_fig.update_layout(
+            title=f"Cumulative Rank IC Trajectory ({fwd_horizon}D Forward Returns)",
+            xaxis_title="Signal Date",
+            yaxis_title="Cumulative Spearman Rank IC",
+            hovermode="x unified",
+            height=400,
+        )
+        st.plotly_chart(cum_fig, width="stretch")
 
 
 def _render_audit_tab(
@@ -694,11 +1046,9 @@ def main() -> None:
     )
     st.title("NSE Quantitative Portfolio Optimization & Risk Analytics Engine")
     st.caption(
-        "Multi-Factor Backtesting (12-1M Momentum, Low Volatility, Value, Quality) | "
-        "Markowitz Efficient Frontier & Risk Parity | Cholesky Monte Carlo VaR & CVaR"
+        "Causal Multi-Factor Backtesting & Rank IC | Ledoit-Wolf Markowitz & Walk-Forward Risk Parity | "
+        "Gaussian & Student-t Cholesky Monte Carlo VaR + Crisis Stress Replay"
     )
-
-    default_start, default_end = default_date_window(years=7)
 
     with st.sidebar:
         st.header("Universe & Backtest Controls")
@@ -715,14 +1065,32 @@ def main() -> None:
         years_window = st.slider("Historical Window (Years)", min_value=3, max_value=10, value=7)
         start_date, end_date = default_date_window(years=years_window)
 
+        factor_strategy_keys = [
+            "multi_factor",
+            "momentum",
+            "low_volatility",
+            "value",
+            "quality",
+            "equal_weight",
+        ]
         primary_strategy = st.selectbox(
             "Primary Factor Strategy",
-            options=list(STRATEGY_LABELS.keys()),
+            options=factor_strategy_keys,
             format_func=lambda k: STRATEGY_LABELS[k],
             index=0,
         )
-        rebalance_freq = st.radio("Rebalance Frequency", options=["Q", "M"], format_func=lambda x: "Quarterly" if x == "Q" else "Monthly", horizontal=True)
-        top_n = st.slider("Top-N Factor Holdings", min_value=5, max_value=min(20, max(5, len(selected_tickers))), value=min(10, max(5, len(selected_tickers))))
+        rebalance_freq = st.radio(
+            "Rebalance Frequency",
+            options=["Q", "M"],
+            format_func=lambda x: "Quarterly" if x == "Q" else "Monthly",
+            horizontal=True,
+        )
+        top_n = st.slider(
+            "Top-N Factor Holdings",
+            min_value=5,
+            max_value=min(20, max(5, len(selected_tickers))),
+            value=min(10, max(5, len(selected_tickers))),
+        )
         weighting_method = st.selectbox(
             "Factor Portfolio Weighting",
             options=["equal", "rank", "inverse_volatility", "min_variance", "max_sharpe", "risk_parity"],
@@ -730,6 +1098,12 @@ def main() -> None:
         )
         max_weight = st.slider("Single-Stock Weight Cap (%)", min_value=10, max_value=40, value=15) / 100.0
         risk_free_rate = st.slider("India Risk-Free Rate (%)", min_value=4.0, max_value=9.0, value=6.5, step=0.25) / 100.0
+
+        use_ledoit_wolf = st.checkbox("Use Analytical Ledoit-Wolf Shrinkage", value=True)
+        enable_vol_target = st.checkbox("Enable Causal Volatility Targeting", value=False)
+        target_vol: float | None = None
+        if enable_vol_target:
+            target_vol = st.slider("Target Annualized Volatility (%)", min_value=8, max_value=20, value=12) / 100.0
 
         st.divider()
         st.header("Indian Transaction Costs (bps)")
@@ -741,6 +1115,7 @@ def main() -> None:
         st.header("Monte Carlo VaR Settings")
         horizon_days = st.selectbox("VaR Horizon (Trading Days)", options=[1, 5, 10, 21], index=0)
         n_simulations = st.select_slider("Monte Carlo Paths", options=[2500, 5000, 10000, 25000], value=10000)
+        student_t_df = st.slider("Student-t Tail Degrees of Freedom", min_value=3, max_value=15, value=5)
 
         refresh_clicked = st.button("Refresh SQLite Cache from Yahoo Finance", width="stretch")
 
@@ -777,6 +1152,7 @@ def main() -> None:
         risk_free_rate=risk_free_rate,
         cost_model=cost_model,
         factor_weights=FactorWeights(),
+        target_volatility=target_vol,
     )
 
     with st.spinner("Running causal multi-factor backtests..."):
@@ -787,11 +1163,12 @@ def main() -> None:
             base_config=base_cfg,
         )
 
-    tab1, tab2, tab3, tab4 = st.tabs(
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(
         [
             "Factor Backtest",
-            "Markowitz & Risk Parity",
-            "Tail Risk & Monte Carlo VaR",
+            "Markowitz & Walk-Forward",
+            "Tail Risk, Student-t VaR & Stress",
+            "Factor Efficacy (Rank IC)",
             "Data Audit & Methodology",
         ]
     )
@@ -799,7 +1176,14 @@ def main() -> None:
     with tab1:
         _render_backtest_tab(strategy_results, primary_strategy)
     with tab2:
-        optimized_weights = _render_optimizer_tab(stock_prices, max_weight, risk_free_rate)
+        optimized_weights = _render_optimizer_tab(
+            stock_prices=stock_prices,
+            benchmark_prices=benchmark_prices,
+            max_weight=max_weight,
+            risk_free_rate=risk_free_rate,
+            use_ledoit_wolf=use_ledoit_wolf,
+            base_cfg=base_cfg,
+        )
     with tab3:
         _render_risk_tab(
             stock_prices=stock_prices,
@@ -808,8 +1192,11 @@ def main() -> None:
             primary_backtest=strategy_results[primary_strategy],
             horizon_days=int(horizon_days),
             n_simulations=int(n_simulations),
+            student_t_df=float(student_t_df),
         )
     with tab4:
+        _render_factor_ic_tab(stock_prices=stock_prices, fundamentals=fundamentals)
+    with tab5:
         _render_audit_tab(stock_prices, status_df, cost_model)
 
 

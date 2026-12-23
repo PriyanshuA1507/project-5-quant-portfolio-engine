@@ -1,6 +1,8 @@
 # NSE Quantitative Portfolio Optimization & Risk Analytics Engine
 
-An institutional-grade Python and Streamlit quantitative equity research platform built for the Indian equity market (NSE). The engine integrates SQLite-cached Yahoo Finance market & financial-statement data, strictly causal multi-factor backtesting with realistic Indian equity delivery transaction costs, constrained Markowitz Mean-Variance & Risk Parity portfolio optimization, and Cholesky-decomposed Monte Carlo Value-at-Risk (VaR / CVaR) tail-risk analytics.
+[![Quantitative Verification CI](https://github.com/PriyanshuA1507/project-5-quant-portfolio-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/PriyanshuA1507/project-5-quant-portfolio-engine/actions/workflows/ci.yml)
+
+An institutional-grade Python and Streamlit quantitative equity research platform built for the Indian equity market (NSE). The engine integrates SQLite-cached Yahoo Finance market & financial-statement data, strictly causal multi-factor backtesting & Rank IC/ICIR efficacy analysis, realistic Indian equity delivery transaction costs, optional causal volatility targeting, analytical Ledoit-Wolf shrinkage Markowitz & walk-forward Risk Parity optimization, Indian crisis stress-test replay, and Gaussian + Fat-Tail Student-t Cholesky Monte Carlo Value-at-Risk (VaR / CVaR) analytics.
 
 > **Live Demo:** _Deploy on Streamlit Community Cloud by connecting this repository and setting the entrypoint to `app/streamlit_app.py`._
 
@@ -73,19 +75,17 @@ All signals are winsorized at `±3.0` standard deviations and standardized cross
   - Market Impact / Slippage: `5.0 bps` (buy & sell)
   - **Effective Total:** `21.0 bps` on buy turnover and `19.5 bps` on sell turnover.
 
-### 4. Portfolio Optimization (`src/optimizer.py`)
-Solved via `scipy.optimize.minimize` (SLSQP) with long-only (`>= 0`), full-investment (`sum(w) = 1`), and configurable concentration caps (`<= 15%` default) plus optional diagonal covariance shrinkage:
-- **Minimum Variance**
-- **Maximum Sharpe Ratio** (default India 10Y G-Sec / T-Bill risk-free rate = `6.5%`)
-- **Risk Parity (Equal Risk Contribution):** Minimizes squared deviations of marginal risk contributions from `1/N`.
-- **Markowitz Efficient Frontier:** Traces optimal risk-return portfolios across feasible target returns.
+### 4. Portfolio Optimization & Walk-Forward Testing (`src/optimizer.py`, `src/backtester.py`)
+Solved via `scipy.optimize.minimize` (SLSQP) with long-only (`>= 0`), full-investment (`sum(w) = 1`), configurable concentration caps (`<= 15%` default), and **Analytical Ledoit-Wolf Covariance Shrinkage** (`estimate_ledoit_wolf_covariance`):
+- **Minimum Variance**, **Maximum Sharpe Ratio** (India 10Y G-Sec / T-Bill risk-free rate = `6.5%`), and **Risk Parity (Equal Risk Contribution)**.
+- **Walk-Forward Out-of-Sample Optimizer Backtests:** Re-estimates Ledoit-Wolf covariance and optimal weights strictly on trailing 252-day returns at each rebalance date (eliminating in-sample hindsight).
+- **Causal Volatility-Targeting Overlay:** Optionally scales equity exposure against India T-Bill cash yield using strictly lagged 21-day realized volatility.
 
-### 5. Tail-Risk & Monte Carlo VaR (`src/risk_analytics.py`)
-- **Performance Ratios:** CAGR, Annualized Volatility, Sharpe, Sortino, Calmar, Max Drawdown & Recovery Days, Rolling 126-day Beta, Alpha, Tracking Error, Information Ratio.
-- **VaR & CVaR (Expected Shortfall) at 95% and 99%:**
-  - Historical empirical quantile & tail mean
-  - Parametric Gaussian closed-form VaR & Expected Shortfall
-  - **Cholesky Monte Carlo:** Decomposes the multi-asset return covariance matrix (`Σ = L Lᵀ`), simulates 10,000+ correlated multi-day asset paths, compounds portfolio returns over the target horizon, and computes empirical tail VaR and CVaR.
+### 5. Tail-Risk, Factor Efficacy & Stress Testing (`src/risk_analytics.py`, `src/factor_engine.py`)
+- **Performance & Diagnostics:** CAGR, Volatility, Sharpe, Sortino, Calmar, Max Drawdown & Recovery Days, Monthly Return Heatmap (Year × Month + YTD), Rolling 126-day Beta, Alpha, Tracking Error, Information Ratio, and exportable CSV / Markdown tear sheets.
+- **Factor Efficacy (Rank IC & ICIR):** Evaluates causal Spearman Rank Information Coefficient and ICIR across 21D and 63D forward horizons.
+- **VaR & CVaR at 95% and 99%:** Historical empirical, Parametric Gaussian, **Gaussian Cholesky Monte Carlo**, and **Fat-Tail Multivariate Student-t Cholesky Monte Carlo** (configurable degrees of freedom) to capture equity crash-regime tail risk.
+- **Indian Crisis Regime Replay:** Evaluates portfolio drawdown & relative outperformance vs. Nifty 50 across COVID-19 Crash, 2022 Global Rate-Hike Selloff, 2023 Banking Volatility, 2024 Election Volatility, and 2024–25 FII Outflow Drawdown.
 
 ---
 
@@ -112,7 +112,7 @@ Verified on the 20-stock liquid NSE large-cap universe cached in `data/nse_marke
 
 - **Survivorship Bias:** Static NSE universes constructed from current Nifty 50 leaders exclude delisted, merged, or index-demoted issuers over the 7-year horizon. Backtest CAGRs should therefore be interpreted as conditional on surviving constituents rather than a point-in-time historical Nifty 500 constituent tape.
 - **Fundamental Restatement Timing:** Yahoo Finance reports restated annual statements rather than as-originally-filed XBRL snapshots; applying a 90-day filing lag mitigates publication-date leakage but does not reconstruct prior-period restatements.
-- **Gaussian Copula in Monte Carlo VaR:** Standard Cholesky-normal simulation captures linear cross-asset correlation but understates extreme crash-regime fat tails compared to Student-t or regime-switching copulas.
+- **Tail Copula Calibration:** Standard Gaussian Cholesky simulation understates crash-regime fat tails; the dashboard pairs it with a multivariate Student-t Cholesky simulation (`df=5` default), though tail dependence remains symmetric rather than asymmetric (Clayton/regime-switching).
 
 ---
 

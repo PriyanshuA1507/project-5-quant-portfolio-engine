@@ -13,7 +13,14 @@ class OptimizationConstraints:
     max_weight: float = 0.15
     risk_free_rate: float = 0.065
     trading_days: int = 252
-    covariance_shrinkage: float = 0.05
+    covariance_shrinkage: float | None = None
+
+
+@dataclass(frozen=True)
+class LedoitWolfEstimate:
+    covariance: np.ndarray
+    shrinkage_intensity: float
+    sample_covariance: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -26,6 +33,7 @@ class OptimizationResult:
     risk_contributions: pd.Series
     success: bool
     message: str
+    shrinkage_intensity: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -36,6 +44,50 @@ class EfficientFrontierResult:
     max_sharpe: OptimizationResult
     risk_parity: OptimizationResult
     equal_weight: OptimizationResult
+    shrinkage_intensity: float = 0.0
+
+
+def estimate_ledoit_wolf_covariance(
+    returns: pd.DataFrame,
+    trading_days: int = 252,
+) -> LedoitWolfEstimate:
+    clean = returns.dropna(how="any")
+    if clean.shape[0] < 2:
+        raise ValueError("Insufficient observations for Ledoit-Wolf covariance estimation.")
+    x = clean.to_numpy(dtype=float)
+    n_obs, n_assets = x.shape
+    centered = x - np.mean(x, axis=0, keepdims=True)
+    sample_daily = (centered.T @ centered) / float(n_obs)
+    sample_daily = 0.5 * (sample_daily + sample_daily.T)
+
+    avg_var = float(np.trace(sample_daily) / n_assets)
+    target = avg_var * np.eye(n_assets, dtype=float)
+
+    x_sq = centered ** 2
+    phi_mat = (x_sq.T @ x_sq) / float(n_obs) - sample_daily ** 2
+    phi = float(np.sum(phi_mat))
+    gamma = float(np.sum((sample_daily - target) ** 2))
+
+    if gamma <= 1e-16:
+        delta = 0.0
+    else:
+        kappa = phi / gamma
+        delta = float(np.clip(kappa / float(n_obs), 0.0, 1.0))
+
+    shrunk_daily = delta * target + (1.0 - delta) * sample_daily
+    shrunk_ann = shrunk_daily * float(trading_days)
+    sample_ann = (centered.T @ centered) / float(max(n_obs - 1, 1)) * float(trading_days)
+
+    shrunk_ann = 0.5 * (shrunk_ann + shrunk_ann.T)
+    min_eig = float(np.min(np.linalg.eigvalsh(shrunk_ann)))
+    if min_eig < 1e-10:
+        shrunk_ann = shrunk_ann + np.eye(n_assets) * (1e-10 - min_eig)
+
+    return LedoitWolfEstimate(
+        covariance=shrunk_ann,
+        shrinkage_intensity=delta,
+        sample_covariance=sample_ann,
+    )
 
 
 def _validate_bounds(n_assets: int, min_weight: float, max_weight: float) -> tuple[float, float]:
@@ -55,13 +107,17 @@ def _validate_bounds(n_assets: int, min_weight: float, max_weight: float) -> tup
 def _estimate_moments(
     returns: pd.DataFrame,
     trading_days: int,
-    covariance_shrinkage: float,
-) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    covariance_shrinkage: float | None,
+) -> tuple[np.ndarray, np.ndarray, list[str], float]:
     clean = returns.dropna(how="any")
     if clean.shape[0] < 2:
         raise ValueError("Insufficient overlapping return observations for optimization.")
     tickers = [str(col) for col in clean.columns]
     mu = clean.mean().to_numpy(dtype=float) * trading_days
+    if covariance_shrinkage is None:
+        lw = estimate_ledoit_wolf_covariance(clean, trading_days=trading_days)
+        return mu, lw.covariance, tickers, lw.shrinkage_intensity
+
     sample_cov = clean.cov(ddof=1).to_numpy(dtype=float) * trading_days
     if covariance_shrinkage > 0.0:
         diag_target = np.diag(np.diag(sample_cov))
@@ -72,7 +128,7 @@ def _estimate_moments(
     min_eig = float(np.min(np.linalg.eigvalsh(cov)))
     if min_eig < 1e-10:
         cov = cov + np.eye(cov.shape[0]) * (1e-10 - min_eig)
-    return mu, cov, tickers
+    return mu, cov, tickers, float(covariance_shrinkage)
 
 
 def _project_weights_onto_simplex_box(
@@ -112,6 +168,7 @@ def _build_result(
     max_weight: float,
     success: bool,
     message: str,
+    shrinkage_intensity: float,
 ) -> OptimizationResult:
     w = _project_weights_onto_simplex_box(weights_arr, min_weight, max_weight)
     exp_ret = float(w @ mu)
@@ -132,6 +189,7 @@ def _build_result(
         risk_contributions=pd.Series(risk_contrib, index=tickers, dtype=float, name="risk_contribution"),
         success=success,
         message=message,
+        shrinkage_intensity=shrinkage_intensity,
     )
 
 
@@ -140,7 +198,7 @@ def optimize_min_variance(
     constraints: OptimizationConstraints | None = None,
 ) -> OptimizationResult:
     cfg = constraints or OptimizationConstraints()
-    mu, cov, tickers = _estimate_moments(returns, cfg.trading_days, cfg.covariance_shrinkage)
+    mu, cov, tickers, shrink = _estimate_moments(returns, cfg.trading_days, cfg.covariance_shrinkage)
     n = len(tickers)
     min_w, max_w = _validate_bounds(n, cfg.min_weight, cfg.max_weight)
     bounds = [(min_w, max_w)] * n
@@ -174,6 +232,7 @@ def optimize_min_variance(
         max_weight=max_w,
         success=bool(res.success),
         message=str(res.message),
+        shrinkage_intensity=shrink,
     )
 
 
@@ -182,7 +241,7 @@ def optimize_max_sharpe(
     constraints: OptimizationConstraints | None = None,
 ) -> OptimizationResult:
     cfg = constraints or OptimizationConstraints()
-    mu, cov, tickers = _estimate_moments(returns, cfg.trading_days, cfg.covariance_shrinkage)
+    mu, cov, tickers, shrink = _estimate_moments(returns, cfg.trading_days, cfg.covariance_shrinkage)
     n = len(tickers)
     min_w, max_w = _validate_bounds(n, cfg.min_weight, cfg.max_weight)
     bounds = [(min_w, max_w)] * n
@@ -235,6 +294,7 @@ def optimize_max_sharpe(
         max_weight=max_w,
         success=bool(best_res.success),
         message=str(best_res.message),
+        shrinkage_intensity=shrink,
     )
 
 
@@ -243,7 +303,7 @@ def optimize_risk_parity(
     constraints: OptimizationConstraints | None = None,
 ) -> OptimizationResult:
     cfg = constraints or OptimizationConstraints()
-    mu, cov, tickers = _estimate_moments(returns, cfg.trading_days, cfg.covariance_shrinkage)
+    mu, cov, tickers, shrink = _estimate_moments(returns, cfg.trading_days, cfg.covariance_shrinkage)
     n = len(tickers)
     min_w, max_w = _validate_bounds(n, cfg.min_weight, cfg.max_weight)
     effective_min = max(min_w, 1e-5) if n * 1e-5 <= 1.0 else min_w
@@ -279,6 +339,7 @@ def optimize_risk_parity(
         max_weight=max_w,
         success=bool(res.success),
         message=str(res.message),
+        shrinkage_intensity=shrink,
     )
 
 
@@ -288,7 +349,7 @@ def optimize_target_return(
     constraints: OptimizationConstraints | None = None,
 ) -> OptimizationResult:
     cfg = constraints or OptimizationConstraints()
-    mu, cov, tickers = _estimate_moments(returns, cfg.trading_days, cfg.covariance_shrinkage)
+    mu, cov, tickers, shrink = _estimate_moments(returns, cfg.trading_days, cfg.covariance_shrinkage)
     n = len(tickers)
     min_w, max_w = _validate_bounds(n, cfg.min_weight, cfg.max_weight)
     bounds = [(min_w, max_w)] * n
@@ -324,6 +385,7 @@ def optimize_target_return(
         max_weight=max_w,
         success=bool(res.success),
         message=str(res.message),
+        shrinkage_intensity=shrink,
     )
 
 
@@ -333,7 +395,7 @@ def compute_efficient_frontier(
     n_points: int = 35,
 ) -> EfficientFrontierResult:
     cfg = constraints or OptimizationConstraints()
-    mu, cov, tickers = _estimate_moments(returns, cfg.trading_days, cfg.covariance_shrinkage)
+    mu, cov, tickers, shrink = _estimate_moments(returns, cfg.trading_days, cfg.covariance_shrinkage)
     n = len(tickers)
     min_w, max_w = _validate_bounds(n, cfg.min_weight, cfg.max_weight)
 
@@ -351,6 +413,7 @@ def compute_efficient_frontier(
         max_weight=max_w,
         success=True,
         message="Equal-weight benchmark portfolio.",
+        shrinkage_intensity=shrink,
     )
 
     max_ret_res = minimize(
@@ -401,4 +464,5 @@ def compute_efficient_frontier(
         max_sharpe=max_sharpe,
         risk_parity=risk_parity,
         equal_weight=equal_w,
+        shrinkage_intensity=shrink,
     )

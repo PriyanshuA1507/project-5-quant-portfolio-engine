@@ -7,8 +7,10 @@ import pytest
 from src.risk_analytics import (
     compute_diversification_metrics,
     compute_drawdown_metrics,
+    compute_historical_stress_tests,
     compute_historical_var_cvar,
     compute_monte_carlo_var_cvar,
+    compute_monthly_return_matrix,
     compute_parametric_var_cvar,
     compute_performance_summary,
     compute_rolling_beta,
@@ -52,17 +54,43 @@ def test_var_and_cvar_mathematical_inequalities(horizon_days: int) -> None:
     assert param_99.cvar >= param_99.var
     assert param_99.cvar >= param_95.cvar
 
-    mc = compute_monte_carlo_var_cvar(
-        asset_returns=asset_returns,
-        weights=weights,
-        horizon_days=horizon_days,
-        n_simulations=15000,
-        seed=42,
+    for dist in ("gaussian", "student_t"):
+        mc = compute_monte_carlo_var_cvar(
+            asset_returns=asset_returns,
+            weights=weights,
+            horizon_days=horizon_days,
+            n_simulations=15000,
+            seed=42,
+            distribution=dist,
+            degrees_of_freedom=5.0,
+        )
+        assert mc.var_99 >= mc.var_95
+        assert mc.cvar_95 >= mc.var_95
+        assert mc.cvar_99 >= mc.var_99
+        assert mc.cvar_99 >= mc.cvar_95
+
+
+def test_student_t_monte_carlo_produces_heavier_99_tail_than_gaussian() -> None:
+    asset_returns = _make_asset_returns(n_days=1200, n_assets=5, seed=33)
+    weights = np.full(5, 0.2)
+    mc_gauss = compute_monte_carlo_var_cvar(
+        asset_returns,
+        weights,
+        horizon_days=1,
+        n_simulations=40000,
+        seed=99,
+        distribution="gaussian",
     )
-    assert mc.var_99 >= mc.var_95
-    assert mc.cvar_95 >= mc.var_95
-    assert mc.cvar_99 >= mc.var_99
-    assert mc.cvar_99 >= mc.cvar_95
+    mc_t = compute_monte_carlo_var_cvar(
+        asset_returns,
+        weights,
+        horizon_days=1,
+        n_simulations=40000,
+        seed=99,
+        distribution="student_t",
+        degrees_of_freedom=4.0,
+    )
+    assert mc_t.cvar_99 > mc_gauss.cvar_99
 
 
 def test_diversification_benefit_portfolio_vol_lte_weighted_individual_vol() -> None:
@@ -90,6 +118,26 @@ def test_cholesky_monte_carlo_preserves_covariance_structure() -> None:
     expected_std = float(np.sqrt(weights @ sample_cov @ weights))
     simulated_std = float(np.std(mc.simulated_returns, ddof=1))
     assert abs(simulated_std - expected_std) / expected_std < 0.03
+
+
+def test_monthly_matrix_and_stress_test_replay() -> None:
+    dates = pd.bdate_range("2020-01-01", "2020-12-31")
+    port = pd.Series(0.001, index=dates)
+    port.loc["2020-02-20":"2020-03-20"] = -0.015
+    bench = pd.Series(0.0008, index=dates)
+    bench.loc["2020-02-20":"2020-03-20"] = -0.020
+
+    matrix = compute_monthly_return_matrix(port)
+    assert matrix.shape == (1, 13)
+    assert "YTD" in matrix.columns
+    assert float(matrix.loc[2020, "Mar"]) < 0.0
+
+    stresses = compute_historical_stress_tests(port, benchmark_returns=bench)
+    assert len(stresses) == 1
+    assert stresses[0].regime == "COVID-19 Liquidity Crash"
+    assert stresses[0].portfolio_return < 0.0
+    assert stresses[0].relative_outperformance is not None
+    assert stresses[0].relative_outperformance > 0.0
 
 
 def test_drawdown_recovery_and_rolling_beta_exact_checks() -> None:

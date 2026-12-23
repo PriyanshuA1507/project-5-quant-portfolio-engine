@@ -12,7 +12,7 @@ from src.backtester import (
     compare_strategies,
     run_backtest,
 )
-from src.factor_engine import compute_factor_snapshot
+from src.factor_engine import compute_factor_ic_report, compute_factor_snapshot
 
 
 def _make_synthetic_market(
@@ -58,7 +58,18 @@ def _make_synthetic_market(
     return prices, benchmark, fundamentals
 
 
-@pytest.mark.parametrize("strategy", ["momentum", "low_volatility", "value", "quality", "multi_factor"])
+@pytest.mark.parametrize(
+    "strategy",
+    [
+        "momentum",
+        "low_volatility",
+        "value",
+        "quality",
+        "multi_factor",
+        "walk_forward_min_variance",
+        "walk_forward_risk_parity",
+    ],
+)
 def test_no_look_ahead_bias_on_rebalance_weights(strategy: str) -> None:
     prices, benchmark, fundamentals = _make_synthetic_market(n_days=750, n_assets=12, seed=7)
     cfg = BacktestConfig(
@@ -142,6 +153,54 @@ def test_zero_transaction_cost_matches_gross_and_net() -> None:
     res = run_backtest(prices, benchmark_prices=benchmark, fundamentals=fundamentals, config=cfg)
     assert np.isclose(res.gross_summary.cagr, res.net_summary.cagr, atol=1e-12)
     pd.testing.assert_series_equal(res.gross_returns, res.net_returns, check_names=False)
+
+
+def test_causal_volatility_targeting_reduces_volatility_without_look_ahead() -> None:
+    prices, benchmark, fundamentals = _make_synthetic_market(n_days=700, n_assets=10, seed=61)
+    unscaled = run_backtest(
+        prices,
+        benchmark_prices=benchmark,
+        fundamentals=fundamentals,
+        config=BacktestConfig(strategy="multi_factor", target_volatility=None),
+    )
+    targeted = run_backtest(
+        prices,
+        benchmark_prices=benchmark,
+        fundamentals=fundamentals,
+        config=BacktestConfig(strategy="multi_factor", target_volatility=0.10, min_equity_exposure=0.25),
+    )
+    assert targeted.net_summary.annualized_volatility < unscaled.net_summary.annualized_volatility
+    assert float(targeted.equity_exposure_series.min()) >= 0.25 - 1e-12
+    assert float(targeted.equity_exposure_series.max()) <= 1.0 + 1e-12
+
+    check_date = targeted.net_returns.index[120]
+    perturbed = prices.copy()
+    perturbed.loc[check_date:] = perturbed.loc[check_date:] * 4.0
+    targeted_perturbed = run_backtest(
+        perturbed,
+        benchmark_prices=benchmark,
+        fundamentals=fundamentals,
+        config=BacktestConfig(strategy="multi_factor", target_volatility=0.10, min_equity_exposure=0.25),
+    )
+    assert np.isclose(
+        float(targeted.equity_exposure_series.loc[check_date]),
+        float(targeted_perturbed.equity_exposure_series.loc[check_date]),
+        atol=1e-12,
+    )
+
+
+def test_factor_ic_report_detects_monotonic_momentum_signal() -> None:
+    dates = pd.bdate_range("2020-01-01", periods=420)
+    n_assets = 8
+    tickers = [f"TREND{i}.NS" for i in range(n_assets)]
+    drifts = np.linspace(0.0001, 0.0015, n_assets)
+    t_grid = np.arange(len(dates))[:, None]
+    prices = pd.DataFrame(100.0 * np.exp(t_grid * drifts[None, :]), index=dates, columns=tickers)
+
+    report = compute_factor_ic_report(prices, forward_days=21, step_days=21, lookback_days=252)
+    mom_row = report.summary[report.summary["Factor"] == "momentum"].iloc[0]
+    assert float(mom_row["Mean Rank IC"]) > 0.99
+    assert int(mom_row["Observations"]) >= 5
 
 
 def test_weights_sum_to_one_and_compare_strategies_runs_cleanly() -> None:

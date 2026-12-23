@@ -68,6 +68,9 @@ class BacktestConfig:
     cost_model: IndianTransactionCostModel = field(default_factory=IndianTransactionCostModel)
     factor_weights: FactorWeights = field(default_factory=FactorWeights)
     allow_fundamental_proxies: bool = True
+    target_volatility: float | None = None
+    vol_target_window: int = 21
+    min_equity_exposure: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -80,6 +83,7 @@ class BacktestResult:
     benchmark_returns: pd.Series | None
     benchmark_equity_curve: pd.Series | None
     weights_history: pd.DataFrame
+    equity_exposure_series: pd.Series
     rebalance_dates: list[pd.Timestamp]
     turnover_series: pd.Series
     transaction_costs_series: pd.Series
@@ -132,7 +136,30 @@ def _compute_target_weights(
     if not available_tickers:
         return np.zeros(n_universe, dtype=float), None
 
-    if config.strategy.lower() == "equal_weight":
+    strategy_key = config.strategy.lower()
+    if strategy_key == "equal_weight":
+        w_series = pd.Series(0.0, index=tickers, dtype=float)
+        w_series.loc[available_tickers] = 1.0 / len(available_tickers)
+        return w_series.to_numpy(dtype=float), None
+
+    if strategy_key in {"walk_forward_min_variance", "walk_forward_max_sharpe", "walk_forward_risk_parity"}:
+        sub_returns = causal_prices[available_tickers].iloc[-(config.lookback_days + 1) :].pct_change(fill_method=None).iloc[1:].dropna(how="any")
+        effective_cap = max(config.max_weight, 1.0 / max(len(available_tickers), 1) + 1e-6)
+        opt_cfg = OptimizationConstraints(
+            min_weight=0.0,
+            max_weight=min(1.0, effective_cap),
+            risk_free_rate=config.risk_free_rate,
+        )
+        if sub_returns.shape[0] >= 30 and len(available_tickers) >= 2:
+            if strategy_key == "walk_forward_min_variance":
+                opt_w = optimize_min_variance(sub_returns, opt_cfg).weights
+            elif strategy_key == "walk_forward_max_sharpe":
+                opt_w = optimize_max_sharpe(sub_returns, opt_cfg).weights
+            else:
+                opt_w = optimize_risk_parity(sub_returns, opt_cfg).weights
+            full_w = pd.Series(0.0, index=tickers, dtype=float)
+            full_w.loc[opt_w.index] = opt_w
+            return (full_w / full_w.sum()).to_numpy(dtype=float), None
         w_series = pd.Series(0.0, index=tickers, dtype=float)
         w_series.loc[available_tickers] = 1.0 / len(available_tickers)
         return w_series.to_numpy(dtype=float), None
@@ -234,11 +261,14 @@ def run_backtest(
     net_ret_arr = np.zeros(n_active, dtype=float)
     turnover_arr = np.zeros(n_active, dtype=float)
     cost_arr = np.zeros(n_active, dtype=float)
+    exposure_arr = np.ones(n_active, dtype=float)
     weights_matrix = np.zeros((n_active, n_assets), dtype=float)
 
     current_weights = np.zeros(n_assets, dtype=float)
     rebalance_dates: list[pd.Timestamp] = []
     latest_snapshot: FactorSnapshot | None = None
+    daily_rf = (1.0 + cfg.risk_free_rate) ** (1.0 / 252.0) - 1.0
+    unscaled_equity_returns: list[float] = []
 
     for step, idx in enumerate(range(warmup_idx, len(dates))):
         current_date = pd.Timestamp(dates[idx])
@@ -263,17 +293,33 @@ def run_backtest(
             if snapshot is not None:
                 latest_snapshot = snapshot
 
+        equity_exposure = 1.0
+        if cfg.target_volatility is not None and cfg.target_volatility > 0.0:
+            if len(unscaled_equity_returns) >= cfg.vol_target_window:
+                trailing_vol = float(
+                    np.std(unscaled_equity_returns[-cfg.vol_target_window :], ddof=1) * np.sqrt(252.0)
+                )
+            else:
+                trailing_returns = asset_returns.iloc[max(1, idx - cfg.vol_target_window) : idx].to_numpy(dtype=float) @ current_weights
+                trailing_vol = float(np.std(trailing_returns, ddof=1) * np.sqrt(252.0)) if trailing_returns.size > 1 else cfg.target_volatility
+            if trailing_vol > 1e-12:
+                equity_exposure = float(np.clip(cfg.target_volatility / trailing_vol, cfg.min_equity_exposure, 1.0))
+
         weights_matrix[step] = current_weights
+        exposure_arr[step] = equity_exposure
         day_asset_ret = asset_returns.iloc[idx].to_numpy(dtype=float)
-        gross_r = float(current_weights @ day_asset_ret)
-        net_r = (1.0 + gross_r) * (1.0 - cost_today) - 1.0
+        raw_equity_r = float(current_weights @ day_asset_ret)
+        unscaled_equity_returns.append(raw_equity_r)
+
+        gross_r = equity_exposure * raw_equity_r + (1.0 - equity_exposure) * daily_rf
+        net_r = (1.0 + gross_r) * (1.0 - equity_exposure * cost_today) - 1.0
 
         gross_ret_arr[step] = gross_r
         net_ret_arr[step] = net_r
-        turnover_arr[step] = turnover_today
-        cost_arr[step] = cost_today
+        turnover_arr[step] = turnover_today * equity_exposure
+        cost_arr[step] = cost_today * equity_exposure
 
-        denom = 1.0 + gross_r
+        denom = 1.0 + raw_equity_r
         if denom > 1e-12:
             current_weights = current_weights * (1.0 + day_asset_ret) / denom
 
@@ -282,6 +328,7 @@ def run_backtest(
     gross_equity = (1.0 + gross_returns).cumprod()
     net_equity = (1.0 + net_returns).cumprod()
     weights_history = pd.DataFrame(weights_matrix, index=active_dates, columns=tickers)
+    exposure_series = pd.Series(exposure_arr, index=active_dates, name="equity_exposure")
     turnover_series = pd.Series(turnover_arr, index=active_dates, name="turnover")
     transaction_costs_series = pd.Series(cost_arr, index=active_dates, name="transaction_cost")
 
@@ -319,6 +366,7 @@ def run_backtest(
         benchmark_returns=bench_returns,
         benchmark_equity_curve=bench_equity,
         weights_history=weights_history,
+        equity_exposure_series=exposure_series,
         rebalance_dates=rebalance_dates,
         turnover_series=turnover_series,
         transaction_costs_series=transaction_costs_series,
@@ -358,6 +406,9 @@ def compare_strategies(
             cost_model=template.cost_model,
             factor_weights=template.factor_weights,
             allow_fundamental_proxies=template.allow_fundamental_proxies,
+            target_volatility=template.target_volatility,
+            vol_target_window=template.vol_target_window,
+            min_equity_exposure=template.min_equity_exposure,
         )
         results[strat] = run_backtest(
             prices=prices,

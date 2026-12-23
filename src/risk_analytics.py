@@ -6,6 +6,14 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
+INDIAN_STRESS_REGIMES: tuple[tuple[str, str, str], ...] = (
+    ("COVID-19 Liquidity Crash", "2020-02-19", "2020-03-24"),
+    ("2022 Global Rate-Hike Selloff", "2022-01-17", "2022-06-17"),
+    ("2023 Adani & Banking Volatility", "2023-01-24", "2023-03-28"),
+    ("2024 Election Volatility Window", "2024-05-27", "2024-06-05"),
+    ("2024-25 FII Outflow Drawdown", "2024-09-26", "2025-03-04"),
+)
+
 
 @dataclass(frozen=True)
 class DrawdownMetrics:
@@ -36,6 +44,20 @@ class MonteCarloVaRResult:
     n_simulations: int
     simulated_returns: np.ndarray
     cholesky_factor: np.ndarray
+    distribution: str = "gaussian"
+    degrees_of_freedom: float | None = None
+
+
+@dataclass(frozen=True)
+class StressScenarioResult:
+    regime: str
+    start_date: str
+    end_date: str
+    trading_days: int
+    portfolio_return: float
+    benchmark_return: float | None
+    relative_outperformance: float | None
+    portfolio_max_drawdown: float
 
 
 @dataclass(frozen=True)
@@ -128,6 +150,68 @@ def compute_rolling_volatility(
     return vol.dropna()
 
 
+def compute_monthly_return_matrix(returns: pd.Series) -> pd.DataFrame:
+    clean = returns.dropna()
+    if clean.empty:
+        return pd.DataFrame()
+    compounded = (1.0 + clean).groupby([clean.index.year, clean.index.month]).prod() - 1.0
+    matrix = compounded.unstack(level=1)
+    month_names = {
+        1: "Jan",
+        2: "Feb",
+        3: "Mar",
+        4: "Apr",
+        5: "May",
+        6: "Jun",
+        7: "Jul",
+        8: "Aug",
+        9: "Sep",
+        10: "Oct",
+        11: "Nov",
+        12: "Dec",
+    }
+    matrix = matrix.reindex(columns=range(1, 13)).rename(columns=month_names)
+    annual = (1.0 + clean).groupby(clean.index.year).prod() - 1.0
+    matrix["YTD"] = annual.reindex(matrix.index)
+    return matrix
+
+
+def compute_historical_stress_tests(
+    portfolio_returns: pd.Series,
+    benchmark_returns: pd.Series | None = None,
+    regimes: tuple[tuple[str, str, str], ...] = INDIAN_STRESS_REGIMES,
+) -> list[StressScenarioResult]:
+    clean_p = portfolio_returns.dropna().sort_index()
+    clean_b = benchmark_returns.dropna().sort_index() if benchmark_returns is not None else None
+    results: list[StressScenarioResult] = []
+    for name, start_str, end_str in regimes:
+        sub_p = clean_p.loc[start_str:end_str]
+        if sub_p.shape[0] < 3:
+            continue
+        p_ret = float((1.0 + sub_p).prod() - 1.0)
+        dd_p = compute_drawdown_metrics(sub_p).max_drawdown
+        b_ret: float | None = None
+        rel: float | None = None
+        if clean_b is not None:
+            sub_b = clean_b.reindex(sub_p.index).dropna()
+            if not sub_b.empty:
+                b_ret = float((1.0 + sub_b).prod() - 1.0)
+                rel = p_ret - b_ret
+        results.append(
+            StressScenarioResult(
+                regime=name,
+                start_date=sub_p.index[0].strftime("%Y-%m-%d"),
+                end_date=sub_p.index[-1].strftime("%Y-%m-%d"),
+                trading_days=int(sub_p.shape[0]),
+                portfolio_return=p_ret,
+                benchmark_return=b_ret,
+                relative_outperformance=rel,
+                portfolio_max_drawdown=dd_p,
+            )
+        )
+    return results
+
+
 def compute_historical_var_cvar(
     returns: pd.Series,
     confidence_level: float = 0.95,
@@ -207,11 +291,19 @@ def compute_monte_carlo_var_cvar(
     horizon_days: int = 1,
     n_simulations: int = 10000,
     seed: int = 42,
+    distribution: str = "gaussian",
+    degrees_of_freedom: float = 5.0,
 ) -> MonteCarloVaRResult:
     if horizon_days < 1:
         raise ValueError("horizon_days must be at least 1.")
     if n_simulations < 100:
         raise ValueError("n_simulations must be at least 100.")
+    dist_key = distribution.strip().lower()
+    if dist_key not in {"gaussian", "student_t"}:
+        raise ValueError("distribution must be 'gaussian' or 'student_t'.")
+    if dist_key == "student_t" and degrees_of_freedom <= 2.0:
+        raise ValueError("degrees_of_freedom must exceed 2.0 for finite variance.")
+
     clean = asset_returns.dropna(how="any")
     if clean.shape[0] < 2:
         raise ValueError("Insufficient overlapping asset returns for Monte Carlo simulation.")
@@ -229,7 +321,17 @@ def compute_monte_carlo_var_cvar(
     rng = np.random.default_rng(seed)
     n_assets = clean.shape[1]
     standard_normals = rng.standard_normal(size=(n_simulations, horizon_days, n_assets))
-    correlated_daily = standard_normals @ chol.T + mu
+
+    if dist_key == "student_t":
+        chi2_draws = rng.chisquare(df=degrees_of_freedom, size=(n_simulations, horizon_days, 1))
+        variance_scale = np.sqrt((degrees_of_freedom - 2.0) / chi2_draws)
+        shocks = (standard_normals @ chol.T) * variance_scale
+        eff_df: float | None = float(degrees_of_freedom)
+    else:
+        shocks = standard_normals @ chol.T
+        eff_df = None
+
+    correlated_daily = shocks + mu
     daily_portfolio_returns = np.tensordot(correlated_daily, w, axes=([2], [0]))
     daily_portfolio_returns = np.clip(daily_portfolio_returns, -0.999999, None)
     horizon_portfolio_returns = np.prod(1.0 + daily_portfolio_returns, axis=1) - 1.0
@@ -252,6 +354,8 @@ def compute_monte_carlo_var_cvar(
         n_simulations=n_simulations,
         simulated_returns=horizon_portfolio_returns,
         cholesky_factor=chol,
+        distribution=dist_key,
+        degrees_of_freedom=eff_df,
     )
 
 

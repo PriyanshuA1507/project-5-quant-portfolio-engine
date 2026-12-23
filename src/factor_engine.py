@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+from scipy.stats import spearmanr
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,13 @@ class FactorSnapshot:
     z_scores: pd.DataFrame
     percentile_ranks: pd.DataFrame
     composite_score: pd.Series
+
+
+@dataclass(frozen=True)
+class FactorICReport:
+    forward_days: int
+    ic_timeseries: pd.DataFrame
+    summary: pd.DataFrame
 
 
 def cross_sectional_zscore(series: pd.Series, clip_limit: float = 3.0) -> pd.Series:
@@ -214,4 +222,87 @@ def compute_factor_snapshot(
         z_scores=z_scores,
         percentile_ranks=percentile_ranks,
         composite_score=composite,
+    )
+
+
+def compute_factor_ic_report(
+    prices: pd.DataFrame,
+    fundamentals: pd.DataFrame | None = None,
+    forward_days: int = 63,
+    step_days: int = 21,
+    lookback_days: int = 252,
+    factor_weights: FactorWeights | None = None,
+    allow_fundamental_proxies: bool = True,
+) -> FactorICReport:
+    ordered = prices.sort_index().ffill()
+    if ordered.shape[0] <= lookback_days + forward_days + 2:
+        raise ValueError("Insufficient price history for factor IC calculation.")
+
+    dates = ordered.index
+    factor_names = ["momentum", "low_volatility", "value", "quality", "composite"]
+    records: list[dict[str, object]] = []
+
+    for idx in range(lookback_days, len(dates) - forward_days, step_days):
+        signal_date = pd.Timestamp(dates[idx])
+        causal_slice = ordered.iloc[: idx + 1]
+        snapshot = compute_factor_snapshot(
+            prices=causal_slice,
+            as_of_date=signal_date,
+            fundamentals=fundamentals,
+            factor_weights=factor_weights,
+            momentum_lookback=lookback_days,
+            allow_fundamental_proxies=allow_fundamental_proxies,
+        )
+        fwd_returns = (ordered.iloc[idx + forward_days] / ordered.iloc[idx]) - 1.0
+        row: dict[str, object] = {"date": signal_date}
+        signal_map = {
+            "momentum": snapshot.z_scores["momentum"],
+            "low_volatility": snapshot.z_scores["low_volatility"],
+            "value": snapshot.z_scores["value"],
+            "quality": snapshot.z_scores["quality"],
+            "composite": snapshot.composite_score,
+        }
+        for name in factor_names:
+            paired = pd.concat([signal_map[name].rename("sig"), fwd_returns.rename("fwd")], axis=1).dropna()
+            if paired.shape[0] >= 4 and paired["sig"].nunique() > 1 and paired["fwd"].nunique() > 1:
+                corr_val = spearmanr(paired["sig"], paired["fwd"]).statistic
+                row[name] = float(corr_val) if pd.notna(corr_val) else np.nan
+            else:
+                row[name] = np.nan
+        records.append(row)
+
+    ic_df = pd.DataFrame(records).set_index("date") if records else pd.DataFrame(columns=factor_names)
+    summary_rows: list[dict[str, object]] = []
+    for name in factor_names:
+        series = ic_df[name].dropna() if name in ic_df.columns else pd.Series(dtype=float)
+        if series.empty:
+            summary_rows.append(
+                {
+                    "Factor": name,
+                    "Mean Rank IC": np.nan,
+                    "IC Std": np.nan,
+                    "ICIR": np.nan,
+                    "Positive IC %": np.nan,
+                    "Observations": 0,
+                }
+            )
+            continue
+        mean_ic = float(series.mean())
+        std_ic = float(series.std(ddof=1)) if series.shape[0] > 1 else 0.0
+        icir = mean_ic / std_ic if std_ic > 1e-12 else 0.0
+        summary_rows.append(
+            {
+                "Factor": name,
+                "Mean Rank IC": mean_ic,
+                "IC Std": std_ic,
+                "ICIR": icir,
+                "Positive IC %": float((series > 0.0).mean()),
+                "Observations": int(series.shape[0]),
+            }
+        )
+
+    return FactorICReport(
+        forward_days=forward_days,
+        ic_timeseries=ic_df,
+        summary=pd.DataFrame(summary_rows),
     )

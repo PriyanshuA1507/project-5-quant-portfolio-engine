@@ -1,0 +1,33 @@
+name: Quantitative Verification CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compile check and zero-comment code audit
+        run: |
+          python -m py_compile src/*.py app/*.py tests/*.py
+          python -c "import io, pathlib, tokenize; files=[f for f in sorted(pathlib.Path('.').rglob('*.py')) if '.venv' not in f.parts]; comments=[(str(f), t.start[0], t.string) for f in files for t in tokenize.generate_tokens(io.StringIO(f.read_text()).readline) if t.type==tokenize.COMMENT]; assert not comments, comments; print(f'Verified {len(files)} files with 0 inline comments')"
+
+      - name: Run pytest verification suite
+        run: pytest

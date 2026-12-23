@@ -7,6 +7,7 @@ import pytest
 from src.optimizer import (
     OptimizationConstraints,
     compute_efficient_frontier,
+    estimate_ledoit_wolf_covariance,
     optimize_max_sharpe,
     optimize_min_variance,
     optimize_risk_parity,
@@ -26,15 +27,29 @@ def _make_correlated_returns(n_days: int = 750, n_assets: int = 10, seed: int = 
     return pd.DataFrame(returns, index=dates, columns=tickers)
 
 
+def test_ledoit_wolf_shrinkage_is_symmetric_pd_and_bounded() -> None:
+    returns = _make_correlated_returns(n_days=120, n_assets=10, seed=17)
+    lw = estimate_ledoit_wolf_covariance(returns, trading_days=252)
+    assert 0.0 <= lw.shrinkage_intensity <= 1.0
+    assert np.allclose(lw.covariance, lw.covariance.T, atol=1e-12)
+    eigvals = np.linalg.eigvalsh(lw.covariance)
+    assert float(eigvals.min()) > 0.0
+
+    cond_sample = float(np.linalg.cond(lw.sample_covariance))
+    cond_shrunk = float(np.linalg.cond(lw.covariance))
+    assert cond_shrunk <= cond_sample + 1e-6
+
+
 def test_weight_conservation_long_only_and_concentration_caps() -> None:
     returns = _make_correlated_returns(n_days=750, n_assets=10, seed=11)
     constraints = OptimizationConstraints(
         min_weight=0.0,
         max_weight=0.15,
         risk_free_rate=0.065,
-        covariance_shrinkage=0.0,
+        covariance_shrinkage=None,
     )
     ef = compute_efficient_frontier(returns, constraints=constraints, n_points=25)
+    assert 0.0 <= ef.shrinkage_intensity <= 1.0
 
     for res in [ef.min_variance, ef.max_sharpe, ef.risk_parity, ef.equal_weight]:
         weights = res.weights.to_numpy(dtype=float)
