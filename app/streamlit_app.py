@@ -30,6 +30,8 @@ from app.ui_theme import (
     render_kpi_grid,
     render_market_pulse_strip,
     render_section_header,
+    render_sidebar_header,
+    render_sidebar_summary,
     render_stock_header_card,
 )
 from src.attribution import (
@@ -2424,21 +2426,46 @@ def main() -> None:
     inject_groww_styles()
 
     with st.sidebar:
-        st.markdown("### QuantPulse Controls")
-        st.caption("Configure your NSE universe, strategy rules, Indian transaction costs, and risk models.")
+        render_sidebar_header()
 
-        with st.expander("1. NSE Universe & Lookback", expanded=True):
+        preset_universes: dict[str, list[str]] = {
+            "Nifty Top 20 (Recommended)": list(DEFAULT_NSE_UNIVERSE[:20]),
+            "Nifty Top 12 (Fast)": list(DEFAULT_NSE_UNIVERSE[:12]),
+            "Full 30 NSE Leaders": list(DEFAULT_NSE_UNIVERSE),
+            "Banks & IT Core (10)": [
+                "HDFCBANK.NS",
+                "ICICIBANK.NS",
+                "SBIN.NS",
+                "KOTAKBANK.NS",
+                "AXISBANK.NS",
+                "TCS.NS",
+                "INFY.NS",
+                "HCLTECH.NS",
+                "WIPRO.NS",
+                "TECHM.NS",
+            ],
+        }
+
+        with st.expander("1. Market Universe & Horizon", expanded=True):
+            preset_choice = st.selectbox(
+                "Universe Preset",
+                options=list(preset_universes.keys()),
+                index=0,
+            )
+            years_window = st.slider("Historical Window (Years)", min_value=3, max_value=10, value=7)
+            start_date, end_date = default_date_window(years=years_window)
+            custom_input = st.text_input("Add Custom NSE Tickers", value="", placeholder="e.g. BAJAJFINSV, ADANIPORTS")
+
+        with st.expander(f"Edit Individual Stocks ({len(preset_universes[preset_choice])} preset)", expanded=False):
             selected_tickers = st.multiselect(
                 "NSE Equities (.NS)",
                 options=list(DEFAULT_NSE_UNIVERSE),
-                default=list(DEFAULT_NSE_UNIVERSE[:20]),
+                default=preset_universes[preset_choice],
+                key=f"tickers_{preset_choice}",
             )
-            custom_input = st.text_input("Add Custom NSE Tickers", value="", placeholder="e.g. BAJAJFINSV, ADANIPORTS")
-            if custom_input.strip():
-                extras = [normalize_ticker(x) for x in custom_input.split(",") if x.strip()]
-                selected_tickers = list(dict.fromkeys([*selected_tickers, *extras]))
-            years_window = st.slider("Historical Window (Years)", min_value=3, max_value=10, value=7)
-            start_date, end_date = default_date_window(years=years_window)
+        if custom_input.strip():
+            extras = [normalize_ticker(x) for x in custom_input.split(",") if x.strip()]
+            selected_tickers = list(dict.fromkeys([*selected_tickers, *extras]))
 
         with st.expander("2. Strategy & Portfolio Rules", expanded=True):
             factor_strategy_keys = [
@@ -2475,7 +2502,8 @@ def main() -> None:
                 options=["equal", "rank", "inverse_volatility", "min_variance", "max_sharpe", "risk_parity"],
                 index=0,
             )
-            max_weight = st.slider("Max Single-Stock Cap (%)", min_value=10, max_value=40, value=15) / 100.0
+            max_weight_pct = st.slider("Max Single-Stock Cap (%)", min_value=10, max_value=40, value=15)
+            max_weight = max_weight_pct / 100.0
             risk_free_rate = st.slider("India Risk-Free Rate (%)", min_value=4.0, max_value=9.0, value=6.5, step=0.25) / 100.0
             use_ledoit_wolf = st.checkbox("Analytical Ledoit-Wolf Shrinkage", value=True)
             enable_vol_target = st.checkbox("Causal Volatility Targeting Overlay", value=False)
@@ -2483,7 +2511,7 @@ def main() -> None:
             if enable_vol_target:
                 target_vol = st.slider("Target Annual Volatility (%)", min_value=8, max_value=20, value=12) / 100.0
 
-        with st.expander("3. Indian Costs & Tail-Risk Engine", expanded=False):
+        with st.expander("3. Indian Taxes & Tail-Risk Engine", expanded=False):
             brokerage_bps = st.number_input("Brokerage (bps)", min_value=0.0, max_value=50.0, value=3.0, step=0.5)
             stt_bps = st.number_input("STT Delivery (bps)", min_value=0.0, max_value=50.0, value=10.0, step=1.0)
             slippage_bps = st.number_input("Slippage (bps)", min_value=0.0, max_value=50.0, value=5.0, step=1.0)
@@ -2491,6 +2519,14 @@ def main() -> None:
             n_simulations = st.select_slider("Monte Carlo Paths", options=[2500, 5000, 10000, 25000], value=10000)
             student_t_df = st.slider("Student-t Degrees of Freedom", min_value=3, max_value=15, value=5)
 
+        preview_buy_bps = float(brokerage_bps) + float(stt_bps) + float(slippage_bps) + 3.0
+        render_sidebar_summary(
+            n_stocks=len(selected_tickers),
+            years=int(years_window),
+            rebalance_label="Quarterly" if rebalance_freq == "Q" else "Monthly",
+            max_cap_pct=int(max_weight_pct),
+            tx_bps=preview_buy_bps,
+        )
         refresh_clicked = st.button("Refresh Live NSE Data", width="stretch")
 
     if len(selected_tickers) < 5:

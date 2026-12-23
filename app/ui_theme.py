@@ -51,13 +51,33 @@ def inject_groww_styles() -> None:
 @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
 html, body, [class*="css"] { font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif; color: #F4F6F9; }
 .stApp { background-color: #121417; }
-.block-container { padding-top: 1.4rem; padding-bottom: 3rem; max-width: 1380px; }
-section[data-testid="stSidebar"] { background-color: #16191E; border-right: 1px solid #262C34; }
-section[data-testid="stSidebar"] .stMarkdown h2, section[data-testid="stSidebar"] .stMarkdown h3 { color: #F4F6F9; font-size: 0.95rem; font-weight: 700; letter-spacing: 0.02em; }
-.groww-hero { background: linear-gradient(135deg, #1B1F24 0%, #162222 100%); border: 1px solid #2A3038; border-radius: 16px; padding: 22px 26px; margin-bottom: 14px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; }
+header[data-testid="stHeader"] { background: rgba(18, 20, 23, 0.92); backdrop-filter: blur(8px); border-bottom: 1px solid #22272F; }
+.block-container { padding-top: 3.8rem !important; padding-bottom: 3rem; max-width: 1380px; }
+section[data-testid="stSidebar"] { background-color: #14171C; border-right: 1px solid #252B34; }
+section[data-testid="stSidebar"] > div:first-child { padding-top: 1.2rem; }
+section[data-testid="stSidebar"] [data-testid="stExpander"] { background-color: #1B1F24; border: 1px solid #2A3038; border-radius: 12px; margin-bottom: 10px; overflow: hidden; }
+section[data-testid="stSidebar"] [data-testid="stExpander"] summary { font-weight: 700; font-size: 0.84rem; color: #E5EBF3; padding: 10px 12px; }
+section[data-testid="stSidebar"] [data-testid="stExpander"] summary:hover { color: #00D09C; }
+section[data-testid="stSidebar"] [data-baseweb="tag"] { background-color: rgba(0, 208, 156, 0.14) !important; border: 1px solid rgba(0, 208, 156, 0.32) !important; border-radius: 6px !important; color: #00D09C !important; font-size: 0.74rem !important; }
+section[data-testid="stSidebar"] [data-baseweb="select"] > div, section[data-testid="stSidebar"] input { background-color: #121417 !important; border-color: #2C333D !important; border-radius: 9px !important; }
+section[data-testid="stSidebar"] .stButton button { background: linear-gradient(135deg, rgba(0, 208, 156, 0.16) 0%, rgba(83, 103, 255, 0.16) 100%); border: 1px solid rgba(0, 208, 156, 0.45); color: #00D09C; border-radius: 10px; font-weight: 700; padding: 0.55rem 0.9rem; transition: all 0.2s ease; }
+section[data-testid="stSidebar"] .stButton button:hover { background: #00D09C; color: #0E1114; border-color: #00D09C; }
+.groww-sb-header { background: linear-gradient(135deg, #1B1F24 0%, #162422 100%); border: 1px solid #2A3038; border-radius: 14px; padding: 14px 16px; margin-bottom: 12px; }
+.groww-sb-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.groww-sb-brand { display: flex; align-items: center; gap: 9px; }
+.groww-sb-dot { width: 26px; height: 26px; border-radius: 50%; background: linear-gradient(135deg, #00D09C 0%, #5367FF 100%); display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 12px; color: #0E1114; }
+.groww-sb-title { font-size: 0.98rem; font-weight: 800; color: #F4F6F9; letter-spacing: -0.01em; }
+.groww-sb-live { font-size: 0.68rem; font-weight: 700; padding: 3px 8px; border-radius: 999px; background: rgba(0, 208, 156, 0.15); color: #00D09C; border: 1px solid rgba(0, 208, 156, 0.32); }
+.groww-sb-desc { font-size: 0.76rem; color: #9AA4B2; line-height: 1.4; margin: 0; }
+.groww-sb-summary { background: #1B1F24; border: 1px solid #2A3038; border-radius: 12px; padding: 12px 14px; margin: 10px 0 12px 0; }
+.groww-sb-summary-title { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #8490A0; margin-bottom: 8px; }
+.groww-sb-summary-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; font-size: 0.77rem; }
+.groww-sb-kv-k { color: #8490A0; }
+.groww-sb-kv-v { color: #F4F6F9; font-weight: 700; font-family: 'JetBrains Mono', monospace; text-align: right; }
+.groww-hero { background: linear-gradient(135deg, #1B1F24 0%, #162222 100%); border: 1px solid #2A3038; border-radius: 16px; padding: 22px 26px; margin-top: 6px; margin-bottom: 14px; display: flex; flex-direction: column; gap: 14px; }
 .groww-brand-row { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
-.groww-logo-dot { width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #00D09C 0%, #5367FF 100%); display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 15px; color: #0E1114; box-shadow: 0 0 18px rgba(0, 208, 156, 0.28); }
-.groww-hero-title { font-size: 1.55rem; font-weight: 800; color: #F4F6F9; margin: 0; letter-spacing: -0.02em; }
+.groww-logo-dot { width: 34px; height: 34px; flex-shrink: 0; border-radius: 50%; background: linear-gradient(135deg, #00D09C 0%, #5367FF 100%); display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 15px; color: #0E1114; box-shadow: 0 0 18px rgba(0, 208, 156, 0.28); }
+.groww-hero-title { font-size: 1.5rem; font-weight: 800; color: #F4F6F9; margin: 0; line-height: 1.2; letter-spacing: -0.02em; }
 .groww-hero-sub { font-size: 0.9rem; color: #9AA4B2; margin: 0; line-height: 1.45; }
 .groww-pill-group { display: flex; flex-wrap: wrap; gap: 8px; }
 .groww-pill { background: #22272E; border: 1px solid #2F3640; color: #D5DDE7; padding: 6px 12px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -110,6 +130,50 @@ div[data-testid="stDataFrame"] { border: 1px solid #2A3038; border-radius: 12px;
         if line.strip()
     )
     st.html(css)
+
+
+def render_sidebar_header() -> None:
+    html = _flatten_html(
+        """
+        <div class="groww-sb-header">
+            <div class="groww-sb-top">
+                <div class="groww-sb-brand">
+                    <span class="groww-sb-dot">Q</span>
+                    <span class="groww-sb-title">QuantPulse Controls</span>
+                </div>
+                <span class="groww-sb-live">NSE &middot; LIVE</span>
+            </div>
+            <p class="groww-sb-desc">
+                Tune your NSE stock universe, factor rules, Indian taxes, and tail-risk parameters below.
+            </p>
+        </div>
+        """
+    )
+    st.html(html)
+
+
+def render_sidebar_summary(
+    n_stocks: int,
+    years: int,
+    rebalance_label: str,
+    max_cap_pct: int,
+    tx_bps: float,
+) -> None:
+    html = _flatten_html(
+        f"""
+        <div class="groww-sb-summary">
+            <div class="groww-sb-summary-title">Active Configuration</div>
+            <div class="groww-sb-summary-grid">
+                <span class="groww-sb-kv-k">Universe</span><span class="groww-sb-kv-v">{n_stocks} Stocks</span>
+                <span class="groww-sb-kv-k">Lookback</span><span class="groww-sb-kv-v">{years} Years</span>
+                <span class="groww-sb-kv-k">Rebalance</span><span class="groww-sb-kv-v">{escape(rebalance_label)}</span>
+                <span class="groww-sb-kv-k">Stock Cap</span><span class="groww-sb-kv-v">{max_cap_pct}%</span>
+                <span class="groww-sb-kv-k">Buy Cost</span><span class="groww-sb-kv-v">{tx_bps:.1f} bps</span>
+            </div>
+        </div>
+        """
+    )
+    st.html(html)
 
 
 def render_hero_header(
