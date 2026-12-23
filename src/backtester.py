@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from src.factor_engine import FactorSnapshot, FactorWeights, compute_factor_snapshot
+from src.hrp_allocator import compute_hrp_allocation
 from src.optimizer import (
     OptimizationConstraints,
     optimize_max_sharpe,
@@ -142,7 +143,12 @@ def _compute_target_weights(
         w_series.loc[available_tickers] = 1.0 / len(available_tickers)
         return w_series.to_numpy(dtype=float), None
 
-    if strategy_key in {"walk_forward_min_variance", "walk_forward_max_sharpe", "walk_forward_risk_parity"}:
+    if strategy_key in {
+        "walk_forward_min_variance",
+        "walk_forward_max_sharpe",
+        "walk_forward_risk_parity",
+        "walk_forward_hrp",
+    }:
         sub_returns = causal_prices[available_tickers].iloc[-(config.lookback_days + 1) :].pct_change(fill_method=None).iloc[1:].dropna(how="any")
         effective_cap = max(config.max_weight, 1.0 / max(len(available_tickers), 1) + 1e-6)
         opt_cfg = OptimizationConstraints(
@@ -155,6 +161,13 @@ def _compute_target_weights(
                 opt_w = optimize_min_variance(sub_returns, opt_cfg).weights
             elif strategy_key == "walk_forward_max_sharpe":
                 opt_w = optimize_max_sharpe(sub_returns, opt_cfg).weights
+            elif strategy_key == "walk_forward_hrp":
+                opt_w = compute_hrp_allocation(
+                    sub_returns,
+                    risk_free_rate=config.risk_free_rate,
+                    min_weight=0.0,
+                    max_weight=min(1.0, effective_cap),
+                ).portfolio.weights
             else:
                 opt_w = optimize_risk_parity(sub_returns, opt_cfg).weights
             full_w = pd.Series(0.0, index=tickers, dtype=float)

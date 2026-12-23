@@ -36,6 +36,7 @@ from src.data_loader import (
     normalize_ticker,
 )
 from src.factor_engine import FactorWeights, compute_factor_ic_report
+from src.hrp_allocator import compute_hrp_allocation, marchenko_pastur_pdf
 from src.optimizer import OptimizationConstraints, compute_efficient_frontier
 from src.risk_analytics import (
     compute_diversification_metrics,
@@ -48,6 +49,7 @@ from src.risk_analytics import (
     compute_rolling_beta,
     compute_rolling_volatility,
 )
+from src.stochastic_analytics import analyze_universe_stochastics
 
 DB_PATH = ROOT_DIR / "data" / "nse_market_cache.sqlite"
 
@@ -60,8 +62,14 @@ STRATEGY_LABELS: dict[str, str] = {
     "equal_weight": "Equal Weight Universe",
     "walk_forward_min_variance": "Walk-Forward Min Variance",
     "walk_forward_risk_parity": "Walk-Forward Risk Parity",
+    "walk_forward_hrp": "Walk-Forward HRP (RMT)",
     "walk_forward_max_sharpe": "Walk-Forward Max Sharpe",
 }
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_universe_stochastics(stock_prices: pd.DataFrame):
+    return analyze_universe_stochastics(stock_prices)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -600,6 +608,7 @@ def _render_optimizer_tab(
         strategies=(
             "walk_forward_min_variance",
             "walk_forward_risk_parity",
+            "walk_forward_hrp",
             "walk_forward_max_sharpe",
             "equal_weight",
         ),
@@ -826,6 +835,418 @@ def _render_black_litterman_tab(
         mime="text/csv",
     )
     return port.weights
+
+
+def _render_hrp_rmt_tab(
+    stock_prices: pd.DataFrame,
+    optimized_weights: dict[str, pd.Series],
+    max_weight: float,
+    risk_free_rate: float,
+) -> pd.Series:
+    returns = stock_prices.pct_change(fill_method=None).dropna(how="any")
+    effective_cap = max(max_weight, 1.0 / max(returns.shape[1], 1) + 0.01)
+
+    st.subheader("Hierarchical Risk Parity (HRP) & Marchenko-Pastur Random Matrix Denoising")
+    st.caption(
+        "Applies Random Matrix Theory (Marchenko-Pastur eigenvalue bound λ+) to separate genuine market/sector factors from estimation noise, then allocates capital via López de Prado's tree clustering & recursive bisection (zero matrix inversion)."
+    )
+
+    c1, c2 = st.columns(2)
+    linkage_method = c1.selectbox("Hierarchical Linkage Method", options=["ward", "average", "single", "complete"], index=0)
+    use_rmt = c2.checkbox("Apply Marchenko-Pastur Correlation Denoising", value=True)
+
+    hrp_res = compute_hrp_allocation(
+        returns=returns,
+        risk_free_rate=risk_free_rate,
+        min_weight=0.0,
+        max_weight=min(1.0, effective_cap),
+        linkage_method=linkage_method,
+        use_rmt_denoising=use_rmt,
+    )
+    port = hrp_res.portfolio
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("HRP Expected Return", _format_pct(port.expected_return))
+    k2.metric("HRP Volatility", _format_pct(port.volatility))
+    k3.metric("HRP Sharpe Ratio", _format_num(port.sharpe_ratio))
+    if hrp_res.rmt_result is not None:
+        rmt = hrp_res.rmt_result
+        k4.metric("Signal Eigenvalues (> λ+)", f"{rmt.n_signal_factors} / {returns.shape[1]}", delta=f"λ+ = {rmt.lambda_plus:.2f}")
+        k5.metric("Signal Variance Share", _format_pct(rmt.variance_explained_by_signal), delta=f"T/N = {rmt.aspect_ratio_q:.1f}")
+    else:
+        k4.metric("RMT Denoising", "Disabled")
+        k5.metric("Ordered Assets", len(hrp_res.ordered_tickers))
+
+    left_col, right_col = st.columns(2)
+    with left_col:
+        if hrp_res.rmt_result is not None:
+            rmt = hrp_res.rmt_result
+            eig_idx = np.arange(1, len(rmt.raw_eigenvalues) + 1)
+            eig_fig = go.Figure()
+            eig_fig.add_trace(
+                go.Bar(
+                    x=eig_idx,
+                    y=rmt.raw_eigenvalues,
+                    name="Empirical Eigenvalues",
+                    marker_color="#3B82F6",
+                    opacity=0.75,
+                )
+            )
+            eig_fig.add_trace(
+                go.Scatter(
+                    x=eig_idx,
+                    y=rmt.denoised_eigenvalues,
+                    mode="lines+markers",
+                    name="Denoised Eigenvalues (MP Shrunk)",
+                    line={"color": "#22C55E", "width": 2.5},
+                )
+            )
+            eig_fig.add_hline(
+                y=rmt.lambda_plus,
+                line_dash="dash",
+                line_color="#EF4444",
+                annotation_text=f"Marchenko-Pastur Cutoff λ+ = {rmt.lambda_plus:.2f}",
+            )
+            eig_fig.update_layout(
+                title="Correlation Eigenspectrum vs. Marchenko-Pastur Noise Bound",
+                xaxis_title="Principal Component Rank",
+                yaxis_title="Eigenvalue",
+                height=390,
+            )
+            st.plotly_chart(eig_fig, width="stretch")
+
+            grid = np.linspace(max(rmt.lambda_minus * 0.8, 0.01), max(rmt.lambda_plus * 1.4, 2.0), 250)
+            mp_pdf = marchenko_pastur_pdf(grid, rmt.aspect_ratio_q)
+            mp_fig = go.Figure()
+            mp_fig.add_trace(
+                go.Histogram(
+                    x=rmt.raw_eigenvalues[rmt.raw_eigenvalues <= rmt.lambda_plus * 1.4],
+                    histnorm="probability density",
+                    nbinsx=16,
+                    name="Empirical Bulk Eigenvalues",
+                    marker_color="#6366F1",
+                    opacity=0.6,
+                )
+            )
+            mp_fig.add_trace(
+                go.Scatter(
+                    x=grid,
+                    y=mp_pdf,
+                    mode="lines",
+                    name="Theoretical Marchenko-Pastur PDF",
+                    line={"color": "#F59E0B", "width": 2.8},
+                )
+            )
+            mp_fig.update_layout(
+                title="Noise Bulk Eigenvalue Density vs. Theoretical Marchenko-Pastur Law",
+                xaxis_title="Eigenvalue (λ)",
+                yaxis_title="Probability Density",
+                height=340,
+            )
+            st.plotly_chart(mp_fig, width="stretch")
+
+    with right_col:
+        qd = hrp_res.quasi_diagonal_correlation
+        short_ord = [t.replace(".NS", "") for t in qd.columns]
+        qd_fig = px.imshow(
+            qd.to_numpy(),
+            x=short_ord,
+            y=short_ord,
+            color_continuous_scale="RdBu_r",
+            zmin=-1.0,
+            zmax=1.0,
+            title=f"Quasi-Diagonalized NSE Correlation Matrix ({linkage_method.title()} Clustering)",
+            height=540,
+        )
+        st.plotly_chart(qd_fig, width="stretch")
+
+    comp_df = pd.DataFrame(
+        {
+            "Ticker": [t.replace(".NS", "") for t in port.weights.index],
+            "HRP Weight (%)": port.weights.values * 100.0,
+            "Risk Parity (%)": optimized_weights["Risk Parity"].reindex(port.weights.index).fillna(0.0).values * 100.0,
+            "Max Sharpe (%)": optimized_weights["Maximum Sharpe"].reindex(port.weights.index).fillna(0.0).values * 100.0,
+        }
+    ).sort_values("HRP Weight (%)", ascending=False)
+    comp_melted = comp_df.melt(id_vars="Ticker", var_name="Allocator", value_name="Weight (%)")
+    comp_fig = px.bar(
+        comp_melted,
+        x="Ticker",
+        y="Weight (%)",
+        color="Allocator",
+        barmode="group",
+        title="Portfolio Allocation Comparison — HRP vs. Risk Parity vs. Markowitz Max Sharpe",
+        height=380,
+    )
+    st.plotly_chart(comp_fig, width="stretch")
+    st.download_button(
+        label="Download HRP Allocation Comparison (CSV)",
+        data=comp_df.to_csv(index=False).encode("utf-8"),
+        file_name="nse_hrp_allocation.csv",
+        mime="text/csv",
+    )
+    return port.weights
+
+
+def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
+    st.subheader("Stochastic Stock Dynamics & 7-Year Historical Trend Lab")
+    st.caption(
+        "Combines GARCH(1,1) MLE conditional volatility, Rescaled Range Hurst Exponents (fractal memory), Ornstein-Uhlenbeck mean-reversion half-lives, 2-State Kalman Filter local linear trends, and Expectation-Maximization (EM) volatility regime switching."
+    )
+
+    with st.spinner("Fitting GARCH(1,1), Hurst, Kalman Filter, OU, and EM volatility regimes across universe..."):
+        summary_df, profiles = cached_universe_stochastics(stock_prices)
+
+    if summary_df.empty:
+        st.warning("Insufficient historical price data for stochastic stock modeling.")
+        return
+
+    st.dataframe(
+        summary_df.style.format(
+            {
+                "Latest Price": "₹{:,.2f}",
+                "1Y Return": "{:+.2%}",
+                "3Y CAGR": "{:+.2%}",
+                "Full CAGR": "{:+.2%}",
+                "Kalman Drift": "{:+.2%}",
+                "Hurst (H)": "{:.3f}",
+                "GARCH Vol": "{:.2%}",
+                "Long-Run Vol": "{:.2%}",
+                "GARCH Persistence": "{:.3f}",
+                "OU Half-Life (D)": "{:.1f}",
+                "Trend Z-Score": "{:+.2f}",
+                "Excess Kurtosis": "{:.2f}",
+                "Stress Prob": "{:.1%}",
+            },
+            na_rep="N/A",
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+    st.download_button(
+        label="Download Universe Stochastic & Trend Screener (CSV)",
+        data=summary_df.to_csv(index=False).encode("utf-8"),
+        file_name="nse_stochastic_screener.csv",
+        mime="text/csv",
+    )
+
+    st.divider()
+    available_tickers = list(profiles.keys())
+    selected_ticker = st.selectbox(
+        "Deep-Dive Single-Stock Historical & Stochastic Inspector",
+        options=available_tickers,
+        index=0,
+    )
+    prof = profiles[selected_ticker]
+    price_series = stock_prices[selected_ticker].dropna().sort_index()
+    sma50_series = price_series.rolling(50).mean()
+    sma200_series = price_series.rolling(200).mean()
+
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("Latest Close", f"₹{prof.latest_price:,.2f}", delta=f"1Y: {_format_pct(prof.return_1y)}")
+    m2.metric("Full-Period CAGR", _format_pct(prof.cagr_full), delta=prof.trend_signal)
+    m3.metric("Hurst Exponent (H)", _format_num(prof.hurst.hurst_exponent, 3), delta=prof.hurst.regime_label)
+    m4.metric(
+        "GARCH(1,1) Current Vol",
+        _format_pct(prof.garch.current_volatility),
+        delta=f"Long-Run: {_format_pct(prof.garch.long_run_volatility)}",
+    )
+    m5.metric(
+        "Kalman Trend Drift",
+        _format_pct(prof.kalman.current_annualized_drift),
+        delta=f"OU Z-Score: {prof.ou.current_zscore:+.2f}",
+    )
+    m6.metric(
+        "EM Stress Probability",
+        _format_pct(float(prof.regimes.stress_probability.iloc[-1])),
+        delta=f"Stress Days: {_format_pct(prof.regimes.stress_fraction)}",
+    )
+
+    price_fig = go.Figure()
+    price_fig.add_trace(
+        go.Scatter(
+            x=price_series.index,
+            y=price_series.values,
+            mode="lines",
+            name=f"{selected_ticker.replace('.NS', '')} Close (₹)",
+            line={"color": "#E2E8F0", "width": 1.8},
+        )
+    )
+    price_fig.add_trace(
+        go.Scatter(
+            x=prof.kalman.filtered_price.index,
+            y=prof.kalman.filtered_price.values,
+            mode="lines",
+            name="Kalman Filter Denoised Trend",
+            line={"color": "#38BDF8", "width": 2.4},
+        )
+    )
+    price_fig.add_trace(
+        go.Scatter(
+            x=sma50_series.index,
+            y=sma50_series.values,
+            mode="lines",
+            name="50-Day SMA",
+            line={"color": "#22C55E", "width": 1.4, "dash": "dot"},
+        )
+    )
+    price_fig.add_trace(
+        go.Scatter(
+            x=sma200_series.index,
+            y=sma200_series.values,
+            mode="lines",
+            name="200-Day SMA",
+            line={"color": "#F59E0B", "width": 1.6, "dash": "dash"},
+        )
+    )
+    stress_mask = prof.regimes.stress_probability >= 0.65
+    in_stress = False
+    band_start = None
+    for dt, is_high in stress_mask.items():
+        if bool(is_high) and not in_stress:
+            in_stress = True
+            band_start = dt
+        elif not bool(is_high) and in_stress:
+            in_stress = False
+            price_fig.add_vrect(x0=band_start, x1=dt, fillcolor="#EF4444", opacity=0.14, line_width=0)
+    if in_stress and band_start is not None:
+        price_fig.add_vrect(x0=band_start, x1=stress_mask.index[-1], fillcolor="#EF4444", opacity=0.14, line_width=0)
+
+    price_fig.update_layout(
+        title=f"{selected_ticker} — Historical Price, Kalman Trend, Moving Averages & EM High-Volatility Regimes (Shaded)",
+        xaxis_title="Date",
+        yaxis_title="Adjusted Price (INR)",
+        hovermode="x unified",
+        height=440,
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0.0},
+    )
+    st.plotly_chart(price_fig, width="stretch")
+
+    g_col, f_col = st.columns(2)
+    with g_col:
+        garch_fig = go.Figure()
+        garch_fig.add_trace(
+            go.Scatter(
+                x=prof.garch.conditional_volatility.index,
+                y=prof.garch.conditional_volatility.values * 100.0,
+                mode="lines",
+                name="GARCH(1,1) Conditional Vol (%)",
+                line={"color": "#A855F7", "width": 2.0},
+            )
+        )
+        garch_fig.add_hline(
+            y=prof.garch.long_run_volatility * 100.0,
+            line_dash="dash",
+            line_color="#F59E0B",
+            annotation_text=f"Long-Run Vol: {prof.garch.long_run_volatility:.1%}",
+        )
+        garch_fig.update_layout(
+            title=f"GARCH(1,1) Conditional Volatility (α={prof.garch.alpha:.3f}, β={prof.garch.beta:.3f}, Persistence={prof.garch.persistence:.3f})",
+            xaxis_title="Date",
+            yaxis_title="Annualized Volatility (%)",
+            height=350,
+        )
+        st.plotly_chart(garch_fig, width="stretch")
+
+    with f_col:
+        fcast_fig = go.Figure()
+        fcast_fig.add_trace(
+            go.Scatter(
+                x=list(prof.garch.forecast_volatility.index),
+                y=prof.garch.forecast_volatility.values * 100.0,
+                mode="lines+markers",
+                name="21-Day GARCH Forecast (%)",
+                line={"color": "#EC4899", "width": 2.4},
+            )
+        )
+        fcast_fig.add_hline(
+            y=prof.garch.long_run_volatility * 100.0,
+            line_dash="dash",
+            line_color="#F59E0B",
+            annotation_text="Unconditional Mean-Reversion Level",
+        )
+        fcast_fig.update_layout(
+            title="Multi-Step GARCH(1,1) Volatility Forecast Term Structure (21 Trading Days)",
+            xaxis_title="Forecast Horizon (Trading Days Ahead)",
+            yaxis_title="Forecast Annualized Volatility (%)",
+            height=350,
+        )
+        st.plotly_chart(fcast_fig, width="stretch")
+
+    d_col, r_col = st.columns(2)
+    with d_col:
+        drift_fig = go.Figure()
+        drift_fig.add_trace(
+            go.Scatter(
+                x=prof.kalman.annualized_drift.index,
+                y=prof.kalman.annualized_drift.values * 100.0,
+                mode="lines",
+                name="Kalman Instantaneous Drift (%)",
+                line={"color": "#22C55E", "width": 2.0},
+            )
+        )
+        drift_fig.add_hline(y=0.0, line_dash="dash", line_color="#94A3B8")
+        drift_fig.update_layout(
+            title="Kalman Filter Time-Varying Annualized Trend Drift (%)",
+            xaxis_title="Date",
+            yaxis_title="Instantaneous Annualized Drift (%)",
+            height=340,
+        )
+        st.plotly_chart(drift_fig, width="stretch")
+
+    with r_col:
+        log_lags = np.log(prof.hurst.lags)
+        log_rs = np.log(prof.hurst.rs_values)
+        fit_line = prof.hurst.hurst_exponent * log_lags + (np.mean(log_rs) - prof.hurst.hurst_exponent * np.mean(log_lags))
+        rw_line = 0.50 * log_lags + (np.mean(log_rs) - 0.50 * np.mean(log_lags))
+        hurst_fig = go.Figure()
+        hurst_fig.add_trace(
+            go.Scatter(
+                x=log_lags,
+                y=log_rs,
+                mode="markers",
+                name="Empirical log(R/S)",
+                marker={"size": 9, "color": "#38BDF8"},
+            )
+        )
+        hurst_fig.add_trace(
+            go.Scatter(
+                x=log_lags,
+                y=fit_line,
+                mode="lines",
+                name=f"Fitted Slope H = {prof.hurst.hurst_exponent:.3f} (R²={prof.hurst.r_squared:.3f})",
+                line={"color": "#22C55E", "width": 2.4},
+            )
+        )
+        hurst_fig.add_trace(
+            go.Scatter(
+                x=log_lags,
+                y=rw_line,
+                mode="lines",
+                name="Random Walk Benchmark (H = 0.50)",
+                line={"color": "#F59E0B", "dash": "dash"},
+            )
+        )
+        hurst_fig.update_layout(
+            title=f"Rescaled Range (R/S) Fractal Scaling | VR(5D)={prof.hurst.variance_ratio_5d:.2f}, VR(21D)={prof.hurst.variance_ratio_21d:.2f}",
+            xaxis_title="log(Lag Window)",
+            yaxis_title="log(R/S Statistic)",
+            height=340,
+        )
+        st.plotly_chart(hurst_fig, width="stretch")
+
+    stats_df = pd.DataFrame(
+        [
+            {"Metric": "1-Month / 3-Month / 6-Month Return", "Value": f"{_format_pct(prof.return_1m)} / {_format_pct(prof.return_3m)} / {_format_pct(prof.return_6m)}"},
+            {"Metric": "1-Year Return / 3-Year CAGR / Full CAGR", "Value": f"{_format_pct(prof.return_1y)} / {_format_pct(prof.cagr_3y)} / {_format_pct(prof.cagr_full)}"},
+            {"Metric": "Distance from 52-Week High", "Value": _format_pct(prof.distance_from_52w_high)},
+            {"Metric": "Return Distribution Skewness / Excess Kurtosis", "Value": f"{prof.skewness:+.3f} / {prof.excess_kurtosis:+.3f} (Jarque-Bera p={prof.jarque_bera_pvalue:.4g})"},
+            {"Metric": "Ornstein-Uhlenbeck Mean-Reversion Speed (θ) & Half-Life", "Value": f"θ = {prof.ou.theta:.4f} | Half-Life = {_format_num(prof.ou.half_life_days, 1)} trading days"},
+            {"Metric": "EM Calm Regime Vol vs. High-Vol Stress Regime Vol", "Value": f"{_format_pct(prof.regimes.calm_annualized_vol)} vs. {_format_pct(prof.regimes.stress_annualized_vol)}"},
+            {"Metric": "Regime Persistence P(Calm→Calm) / P(Stress→Stress)", "Value": f"{prof.regimes.transition_matrix[0, 0]:.1%} / {prof.regimes.transition_matrix[1, 1]:.1%}"},
+        ]
+    )
+    st.dataframe(stats_df, width="stretch", hide_index=True)
 
 
 def _render_risk_tab(
@@ -1220,8 +1641,8 @@ def main() -> None:
     )
     st.title("NSE Quantitative Portfolio Optimization & Risk Analytics Engine")
     st.caption(
-        "Causal Multi-Factor Backtesting & Rank IC | Ledoit-Wolf Markowitz & Walk-Forward Risk Parity | "
-        "Gaussian & Student-t Cholesky Monte Carlo VaR + Crisis Stress Replay"
+        "Multi-Factor Backtesting & Rank IC | Ledoit-Wolf Markowitz, Black-Litterman & RMT-HRP | "
+        "GARCH(1,1), Hurst, Kalman & EM Regimes | Gaussian & Student-t Cholesky Monte Carlo VaR"
     )
 
     with st.sidebar:
@@ -1337,12 +1758,14 @@ def main() -> None:
             base_config=base_cfg,
         )
 
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs(
         [
             "Factor Backtest",
             "Markowitz & Walk-Forward",
             "Black-Litterman Views",
+            "HRP & Random Matrix Theory",
             "Tail Risk, Student-t VaR & Stress",
+            "Stochastic Stock & Trend Lab",
             "Factor Efficacy (Rank IC)",
             "Data Audit & Methodology",
         ]
@@ -1370,6 +1793,14 @@ def main() -> None:
         )
         optimized_weights["Black-Litterman Posterior"] = bl_weights
     with tab4:
+        hrp_weights = _render_hrp_rmt_tab(
+            stock_prices=stock_prices,
+            optimized_weights=optimized_weights,
+            max_weight=max_weight,
+            risk_free_rate=risk_free_rate,
+        )
+        optimized_weights["Hierarchical Risk Parity (HRP)"] = hrp_weights
+    with tab5:
         _render_risk_tab(
             stock_prices=stock_prices,
             benchmark_prices=benchmark_prices,
@@ -1379,9 +1810,11 @@ def main() -> None:
             n_simulations=int(n_simulations),
             student_t_df=float(student_t_df),
         )
-    with tab5:
-        _render_factor_ic_tab(stock_prices=stock_prices, fundamentals=fundamentals)
     with tab6:
+        _render_stochastic_trend_tab(stock_prices=stock_prices)
+    with tab7:
+        _render_factor_ic_tab(stock_prices=stock_prices, fundamentals=fundamentals)
+    with tab8:
         _render_audit_tab(stock_prices, status_df, cost_model)
 
 

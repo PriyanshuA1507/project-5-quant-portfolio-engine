@@ -15,14 +15,19 @@ flowchart LR
     YF["Yahoo Finance API\n(NSE .NS & ^NSEI)"] --> DL["src/data_loader.py\nSQLite OHLCV & Fundamentals Cache\n+ Corporate Action Audit"]
     DL --> FE["src/factor_engine.py\n12-1M Momentum | Low Vol\nEarnings Yield | Quality ROE"]
     DL --> OPT["src/optimizer.py\nLedoit-Wolf Markowitz\nMax Sharpe | Min Var | Risk Parity"]
+    DL --> HRP["src/hrp_allocator.py\nMarchenko-Pastur RMT Denoising\n& Hierarchical Risk Parity"]
+    DL --> STO["src/stochastic_analytics.py\nGARCH(1,1) MLE | Hurst | Kalman\nOrnstein-Uhlenbeck | EM Regimes"]
     FE --> BL["src/black_litterman.py\nBayesian Prior + Investor/Factor Views"]
     OPT --> BL
     FE --> BT["src/backtester.py\nCausal M/Q Rebalancing + Vol Targeting\nIndian Cost Model (Brokerage+STT+Slippage)"]
     OPT --> BT
+    HRP --> BT
     BT --> RA["src/risk_analytics.py\nRolling Beta | Stress Replay\nGaussian & Student-t Cholesky VaR/CVaR"]
     BL --> RA
+    HRP --> RA
     OPT --> RA
-    RA --> UI["app/streamlit_app.py\nInteractive 6-Tab Plotly Dashboard"]
+    STO --> UI
+    RA --> UI["app/streamlit_app.py\nInteractive 8-Tab Plotly Dashboard"]
 ```
 
 ---
@@ -32,21 +37,25 @@ flowchart LR
 ```text
 project-5-quant-portfolio-engine/
 ├── app/
-│   └── streamlit_app.py        # Interactive 6-tab Plotly & Streamlit dashboard
+│   └── streamlit_app.py        # Interactive 8-tab Plotly & Streamlit dashboard
 ├── src/
 │   ├── __init__.py
 │   ├── data_loader.py          # NSE .NS / ^NSEI ingestion, SQLite cache, income_stmt/balance_sheet fundamentals, audit
 │   ├── factor_engine.py        # Causal cross-sectional z-scoring, ranking & Spearman Rank IC / ICIR
-│   ├── backtester.py           # Monthly/Quarterly rebalancing, walk-forward optimizers, vol targeting & Indian costs
+│   ├── backtester.py           # Monthly/Quarterly rebalancing, walk-forward optimizers/HRP, vol targeting & Indian costs
 │   ├── optimizer.py            # Ledoit-Wolf shrinkage + SciPy SLSQP Efficient Frontier, Max Sharpe, Min Var, Risk Parity
 │   ├── black_litterman.py      # Bayesian Black-Litterman equilibrium prior, absolute/relative & factor-implied views
+│   ├── hrp_allocator.py        # Marchenko-Pastur Random Matrix Theory denoising & López de Prado HRP allocator
+│   ├── stochastic_analytics.py # GARCH(1,1) MLE, Hurst R/S, Variance Ratios, Ornstein-Uhlenbeck, Kalman Filter & EM Regimes
 │   └── risk_analytics.py       # Drawdowns, Monthly Matrix, Stress Replay, Gaussian & Student-t Cholesky MC VaR/CVaR
 ├── tests/
 │   ├── test_backtester.py      # Look-ahead bias invariance, vol targeting, Rank IC, transaction cost drag tests
 │   ├── test_black_litterman.py # Zero-views prior identity, confidence monotonicity, relative tilt & PD covariance tests
 │   ├── test_data_loader.py     # Ticker normalization, MultiIndex extraction, SQLite round-trip & corporate action tests
+│   ├── test_hrp.py             # Marchenko-Pastur PDF/trace/conditioning, HRP clustering & walk-forward causality tests
 │   ├── test_optimizer.py       # Ledoit-Wolf shrinkage, simplex/box bounds, optimality, Risk Parity dispersion tests
-│   └── test_risk_metrics.py    # Gaussian & Student-t VaR/CVaR inequalities, stress replay & Cholesky tests
+│   ├── test_risk_metrics.py    # Gaussian & Student-t VaR/CVaR inequalities, stress replay & Cholesky tests
+│   └── test_stochastic.py      # GARCH(1,1) MLE convergence, Hurst separation, OU half-life, Kalman & EM regime tests
 ├── .streamlit/
 │   └── config.toml             # Streamlit theme and server config
 ├── pyproject.toml
@@ -92,7 +101,17 @@ Solved via `scipy.optimize.minimize` (SLSQP) with long-only (`>= 0`), full-inves
 - **Investor & Quant Factor Views:** Supports absolute views, relative outperformance views, and automated factor-implied relative pairs generated from live Multi-Factor Z-Scores, mapping view confidence $c \in (0, 1)$ to view uncertainty $\Omega = \text{diag}(P(\tau\Sigma)P^T)\cdot\frac{1-c}{c}$.
 - **Constrained Posterior Utility Maximization:** Solves for long-only, concentration-capped Black-Litterman weights and visualizes exact active tilts ($w_{BL} - w_{\text{prior}}$) alongside posterior return shifts.
 
-### 6. Tail-Risk, Factor Efficacy & Stress Testing (`src/risk_analytics.py`, `src/factor_engine.py`)
+### 6. Hierarchical Risk Parity & Random Matrix Theory (`src/hrp_allocator.py`)
+- **Marchenko-Pastur Correlation Denoising:** Computes the exact RMT noise upper bound $\lambda_+ = (1 + \sqrt{N/T})^2$, isolates true signal eigenvalues ($\lambda_i > \lambda_+$), shrinks noise eigenvalues to preserve matrix trace, and improves covariance conditioning.
+- **López de Prado HRP:** Uses correlation-distance hierarchical clustering ($d_{ij} = \sqrt{\frac{1}{2}(1 - \rho_{ij})}$), quasi-diagonal seriation, and recursive inverse-variance bisection — requiring zero matrix inversion. Also evaluated strictly out-of-sample via `walk_forward_hrp`.
+
+### 7. Stochastic Stock Dynamics & Historical Trend Lab (`src/stochastic_analytics.py`)
+- **GARCH(1,1) Maximum Likelihood Estimation:** Estimates $\sigma_t^2 = \omega + \alpha \varepsilon_{t-1}^2 + \beta \sigma_{t-1}^2$ under stationarity ($\alpha + \beta < 1$), outputting historical conditional volatility, half-life, long-run volatility, and a 21-day term-structure forecast.
+- **Fractal Memory (Hurst Exponent & Variance Ratios):** Computes multi-scale Rescaled Range ($R/S$) Hurst Exponent ($H$) and Lo-MacKinlay Variance Ratios ($VR(5), VR(21)$) to classify stocks as Trending ($H > 0.55$), Random Walk, or Mean-Reverting ($H < 0.45$).
+- **Ornstein-Uhlenbeck & 2-State Kalman Filter:** Fits continuous-time OU mean-reversion speed ($\theta$) and half-life on detrended log prices alongside a discrete Kalman Filter extracting denoised price trends and time-varying annualized drift over 7 years.
+- **EM Volatility Regime Switching:** Fits a 2-state Gaussian Mixture via Expectation-Maximization on rolling log-volatility to estimate daily High-Volatility Stress probabilities and empirical Markov regime transition matrices.
+
+### 8. Tail-Risk, Factor Efficacy & Stress Testing (`src/risk_analytics.py`, `src/factor_engine.py`)
 - **Performance & Diagnostics:** CAGR, Volatility, Sharpe, Sortino, Calmar, Max Drawdown & Recovery Days, Monthly Return Heatmap (Year × Month + YTD), Rolling 126-day Beta, Alpha, Tracking Error, Information Ratio, and exportable CSV / Markdown tear sheets.
 - **Factor Efficacy (Rank IC & ICIR):** Evaluates causal Spearman Rank Information Coefficient and ICIR across 21D and 63D forward horizons.
 - **VaR & CVaR at 95% and 99%:** Historical empirical, Parametric Gaussian, **Gaussian Cholesky Monte Carlo**, and **Fat-Tail Multivariate Student-t Cholesky Monte Carlo** (configurable degrees of freedom) to capture equity crash-regime tail risk.
