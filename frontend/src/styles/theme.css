@@ -1023,6 +1023,41 @@ body,
   font-size: 0.9rem;
 }
 
+.recharts-wrapper text,
+.recharts-cartesian-axis-tick-value,
+.recharts-cartesian-axis-tick text,
+.recharts-label {
+  fill: #cfd6ff !important;
+  color: #cfd6ff !important;
+}
+
+.recharts-legend-item-text {
+  color: #e2e7ff !important;
+  font-weight: 500;
+}
+
+.recharts-default-tooltip {
+  background-color: #13183b !important;
+  border: 1px solid rgba(154, 168, 255, 0.48) !important;
+  border-radius: 10px !important;
+  color: #f4f6ff !important;
+  box-shadow: 0 12px 28px rgba(4, 7, 22, 0.72) !important;
+}
+
+.recharts-tooltip-label {
+  color: #ffffff !important;
+  font-weight: 700 !important;
+  margin-bottom: 4px !important;
+}
+
+.recharts-tooltip-item-list,
+.recharts-tooltip-item,
+.recharts-tooltip-item-name,
+.recharts-tooltip-item-value,
+.recharts-tooltip-item-separator {
+  color: #e5e9ff !important;
+}
+
 .control-inline-row {
   display: flex;
   flex-wrap: wrap;
