@@ -18,6 +18,13 @@ from src.backtester import (
     IndianTransactionCostModel,
     compare_strategies,
 )
+from src.black_litterman import (
+    BlackLittermanConfig,
+    InvestorView,
+    compute_black_litterman,
+    estimate_risk_aversion,
+    generate_factor_views_from_snapshot,
+)
 from src.data_loader import (
     BENCHMARK_TICKER,
     DEFAULT_NSE_UNIVERSE,
@@ -654,6 +661,173 @@ def _render_optimizer_tab(
     return {name: obj.weights for name, obj in portfolios.items()}
 
 
+def _render_black_litterman_tab(
+    stock_prices: pd.DataFrame,
+    benchmark_prices: pd.Series,
+    latest_snapshot,
+    max_weight: float,
+    risk_free_rate: float,
+    use_ledoit_wolf: bool,
+) -> pd.Series:
+    returns = stock_prices.pct_change(fill_method=None).dropna(how="any")
+    tickers = list(returns.columns)
+    n_assets = len(tickers)
+    effective_cap = max(max_weight, 1.0 / max(n_assets, 1) + 0.01)
+
+    bench_ret = benchmark_prices.pct_change(fill_method=None).dropna() if not benchmark_prices.empty else pd.Series(dtype=float)
+    default_delta = round(estimate_risk_aversion(bench_ret, risk_free_rate=risk_free_rate), 2)
+
+    st.subheader("Black-Litterman Bayesian Portfolio Allocation")
+    st.caption(
+        "Blends reverse-engineered market equilibrium returns (Π = δΣw) with quantitative factor-implied or discretionary investor views via Bayesian updating."
+    )
+
+    p_col1, p_col2, p_col3 = st.columns(3)
+    risk_aversion = p_col1.slider(
+        "Market Risk Aversion (δ)",
+        min_value=1.0,
+        max_value=6.0,
+        value=float(default_delta),
+        step=0.1,
+    )
+    tau = p_col2.slider("Prior Uncertainty Scalar (τ)", min_value=0.01, max_value=0.20, value=0.05, step=0.01)
+    include_factor_views = p_col3.checkbox("Auto-Include Factor-Implied Relative Views", value=True)
+
+    views: list[InvestorView] = []
+    if include_factor_views and latest_snapshot is not None:
+        views.extend(generate_factor_views_from_snapshot(latest_snapshot, n_pairs=3))
+
+    st.markdown("**Add Custom Discretionary Views (Optional)**")
+    v_left, v_right = st.columns(2)
+    with v_left:
+        enable_abs = st.checkbox("Enable Custom Absolute View", value=True)
+        abs_asset = st.selectbox("Absolute View Stock", options=tickers, index=0, key="bl_abs_asset")
+        abs_ret = st.slider("Expected Annual Return (%)", min_value=0, max_value=40, value=20, key="bl_abs_ret") / 100.0
+        abs_conf = st.slider("Absolute View Confidence (%)", min_value=10, max_value=95, value=65, key="bl_abs_conf") / 100.0
+        if enable_abs:
+            views.append(
+                InvestorView(
+                    long_asset=abs_asset,
+                    expected_return=abs_ret,
+                    confidence=abs_conf,
+                    label=f"Absolute: {abs_asset.replace('.NS', '')} = {abs_ret:.0%}",
+                )
+            )
+    with v_right:
+        enable_rel = st.checkbox("Enable Custom Relative View (Long vs. Short)", value=True)
+        rel_long = st.selectbox("Outperformer (Long)", options=tickers, index=min(1, n_assets - 1), key="bl_rel_long")
+        rel_short = st.selectbox("Underperformer (Short)", options=tickers, index=min(2, n_assets - 1), key="bl_rel_short")
+        rel_spread = st.slider("Expected Outperformance Spread (%)", min_value=1, max_value=20, value=4, key="bl_rel_spread") / 100.0
+        rel_conf = st.slider("Relative View Confidence (%)", min_value=10, max_value=95, value=70, key="bl_rel_conf") / 100.0
+        if enable_rel and rel_long != rel_short:
+            views.append(
+                InvestorView(
+                    long_asset=rel_long,
+                    short_asset=rel_short,
+                    expected_return=rel_spread,
+                    confidence=rel_conf,
+                    label=f"Relative: {rel_long.replace('.NS', '')} > {rel_short.replace('.NS', '')} by +{rel_spread:.0%}",
+                )
+            )
+
+    bl_cfg = BlackLittermanConfig(
+        risk_aversion=float(risk_aversion),
+        tau=float(tau),
+        risk_free_rate=risk_free_rate,
+        min_weight=0.0,
+        max_weight=min(1.0, effective_cap),
+        covariance_shrinkage=None if use_ledoit_wolf else 0.0,
+    )
+    bl_res = compute_black_litterman(returns=returns, views=views, config=bl_cfg)
+    port = bl_res.optimized_portfolio
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Posterior Expected Return", _format_pct(port.expected_return))
+    m2.metric("Posterior Volatility", _format_pct(port.volatility))
+    m3.metric("Posterior Sharpe Ratio", _format_num(port.sharpe_ratio))
+    m4.metric("Active Views Applied", len(bl_res.views_applied), delta=f"Max Tilt: {_format_pct(float(bl_res.active_tilts.abs().max()))}")
+
+    if bl_res.views_applied:
+        views_df = pd.DataFrame(
+            [
+                {
+                    "View": v.label or f"{v.long_asset} vs {v.short_asset or 'Absolute'}",
+                    "Type": "Relative" if v.is_relative else "Absolute",
+                    "Expected Return / Spread": v.expected_return,
+                    "Confidence": v.confidence,
+                }
+                for v in bl_res.views_applied
+            ]
+        )
+        st.dataframe(
+            views_df.style.format({"Expected Return / Spread": "{:+.2%}", "Confidence": "{:.0%}"}),
+            width="stretch",
+            hide_index=True,
+        )
+
+    c_left, c_right = st.columns(2)
+    with c_left:
+        ret_df = bl_res.return_comparison[["Ticker", "Implied Prior Return", "BL Posterior Return"]].copy()
+        ret_df["Ticker"] = [t.replace(".NS", "") for t in ret_df["Ticker"]]
+        ret_df["Implied Prior Return"] *= 100.0
+        ret_df["BL Posterior Return"] *= 100.0
+        ret_melted = ret_df.melt(id_vars="Ticker", var_name="Estimate", value_name="Annualized Return (%)")
+        ret_fig = px.bar(
+            ret_melted,
+            x="Ticker",
+            y="Annualized Return (%)",
+            color="Estimate",
+            barmode="group",
+            title="Equilibrium Prior vs. Black-Litterman Posterior Returns (%)",
+            height=400,
+        )
+        st.plotly_chart(ret_fig, width="stretch")
+
+    with c_right:
+        tilts = bl_res.active_tilts.sort_values(ascending=True)
+        tilt_colors = ["#22C55E" if val >= 0.0 else "#EF4444" for val in tilts.values]
+        tilt_fig = go.Figure(
+            go.Bar(
+                x=tilts.values * 100.0,
+                y=[t.replace(".NS", "") for t in tilts.index],
+                orientation="h",
+                marker_color=tilt_colors,
+            )
+        )
+        tilt_fig.add_vline(x=0.0, line_color="#94A3B8", line_width=1)
+        tilt_fig.update_layout(
+            title="Active Portfolio Tilts vs. Equilibrium Prior (Percentage Points)",
+            xaxis_title="Weight Tilt (pp)",
+            height=400,
+        )
+        st.plotly_chart(tilt_fig, width="stretch")
+
+    st.subheader("Black-Litterman Posterior Returns & Allocation Breakdown")
+    display_comp = bl_res.return_comparison.sort_values("BL Weight", ascending=False)
+    st.dataframe(
+        display_comp.style.format(
+            {
+                "Historical Mean": "{:.2%}",
+                "Implied Prior Return": "{:.2%}",
+                "BL Posterior Return": "{:.2%}",
+                "Return Shift": "{:+.2%}",
+                "Prior Weight": "{:.2%}",
+                "BL Weight": "{:.2%}",
+                "Active Tilt": "{:+.2%}",
+            }
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+    st.download_button(
+        label="Download Black-Litterman Posterior Table (CSV)",
+        data=display_comp.to_csv(index=False).encode("utf-8"),
+        file_name="nse_black_litterman_allocation.csv",
+        mime="text/csv",
+    )
+    return port.weights
+
+
 def _render_risk_tab(
     stock_prices: pd.DataFrame,
     benchmark_prices: pd.Series,
@@ -1163,10 +1337,11 @@ def main() -> None:
             base_config=base_cfg,
         )
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
         [
             "Factor Backtest",
             "Markowitz & Walk-Forward",
+            "Black-Litterman Views",
             "Tail Risk, Student-t VaR & Stress",
             "Factor Efficacy (Rank IC)",
             "Data Audit & Methodology",
@@ -1185,6 +1360,16 @@ def main() -> None:
             base_cfg=base_cfg,
         )
     with tab3:
+        bl_weights = _render_black_litterman_tab(
+            stock_prices=stock_prices,
+            benchmark_prices=benchmark_prices,
+            latest_snapshot=strategy_results[primary_strategy].latest_factor_snapshot,
+            max_weight=max_weight,
+            risk_free_rate=risk_free_rate,
+            use_ledoit_wolf=use_ledoit_wolf,
+        )
+        optimized_weights["Black-Litterman Posterior"] = bl_weights
+    with tab4:
         _render_risk_tab(
             stock_prices=stock_prices,
             benchmark_prices=benchmark_prices,
@@ -1194,9 +1379,9 @@ def main() -> None:
             n_simulations=int(n_simulations),
             student_t_df=float(student_t_df),
         )
-    with tab4:
-        _render_factor_ic_tab(stock_prices=stock_prices, fundamentals=fundamentals)
     with tab5:
+        _render_factor_ic_tab(stock_prices=stock_prices, fundamentals=fundamentals)
+    with tab6:
         _render_audit_tab(stock_prices, status_df, cost_model)
 
 

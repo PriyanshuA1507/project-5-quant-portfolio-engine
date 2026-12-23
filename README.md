@@ -14,12 +14,15 @@ An institutional-grade Python and Streamlit quantitative equity research platfor
 flowchart LR
     YF["Yahoo Finance API\n(NSE .NS & ^NSEI)"] --> DL["src/data_loader.py\nSQLite OHLCV & Fundamentals Cache\n+ Corporate Action Audit"]
     DL --> FE["src/factor_engine.py\n12-1M Momentum | Low Vol\nEarnings Yield | Quality ROE"]
-    DL --> OPT["src/optimizer.py\nMarkowitz Efficient Frontier\nMax Sharpe | Min Var | Risk Parity"]
-    FE --> BT["src/backtester.py\nCausal M/Q Rebalancing\nIndian Cost Model (Brokerage+STT+Slippage)"]
+    DL --> OPT["src/optimizer.py\nLedoit-Wolf Markowitz\nMax Sharpe | Min Var | Risk Parity"]
+    FE --> BL["src/black_litterman.py\nBayesian Prior + Investor/Factor Views"]
+    OPT --> BL
+    FE --> BT["src/backtester.py\nCausal M/Q Rebalancing + Vol Targeting\nIndian Cost Model (Brokerage+STT+Slippage)"]
     OPT --> BT
-    BT --> RA["src/risk_analytics.py\nRolling Beta | Sortino | Calmar\nHistorical, Parametric & Cholesky MC VaR/CVaR"]
+    BT --> RA["src/risk_analytics.py\nRolling Beta | Stress Replay\nGaussian & Student-t Cholesky VaR/CVaR"]
+    BL --> RA
     OPT --> RA
-    RA --> UI["app/streamlit_app.py\nInteractive Plotly Dashboard"]
+    RA --> UI["app/streamlit_app.py\nInteractive 6-Tab Plotly Dashboard"]
 ```
 
 ---
@@ -29,18 +32,21 @@ flowchart LR
 ```text
 project-5-quant-portfolio-engine/
 ├── app/
-│   └── streamlit_app.py        # Interactive 4-tab Plotly & Streamlit dashboard
+│   └── streamlit_app.py        # Interactive 6-tab Plotly & Streamlit dashboard
 ├── src/
 │   ├── __init__.py
 │   ├── data_loader.py          # NSE .NS / ^NSEI ingestion, SQLite cache, income_stmt/balance_sheet fundamentals, audit
-│   ├── factor_engine.py        # Causal cross-sectional z-scoring & ranking for Momentum, Low-Vol, Value, Quality
-│   ├── backtester.py           # Monthly/Quarterly rebalancing engine + Indian delivery equity cost model
-│   ├── optimizer.py            # SciPy SLSQP Markowitz Efficient Frontier, Max Sharpe, Min Variance, Risk Parity
-│   └── risk_analytics.py       # Drawdowns, Rolling Beta, Historical/Parametric/Cholesky Monte Carlo VaR & CVaR
+│   ├── factor_engine.py        # Causal cross-sectional z-scoring, ranking & Spearman Rank IC / ICIR
+│   ├── backtester.py           # Monthly/Quarterly rebalancing, walk-forward optimizers, vol targeting & Indian costs
+│   ├── optimizer.py            # Ledoit-Wolf shrinkage + SciPy SLSQP Efficient Frontier, Max Sharpe, Min Var, Risk Parity
+│   ├── black_litterman.py      # Bayesian Black-Litterman equilibrium prior, absolute/relative & factor-implied views
+│   └── risk_analytics.py       # Drawdowns, Monthly Matrix, Stress Replay, Gaussian & Student-t Cholesky MC VaR/CVaR
 ├── tests/
-│   ├── test_backtester.py      # Look-ahead bias invariance, transaction cost drag, weight conservation tests
-│   ├── test_optimizer.py       # Simplex/box bounds, optimality, Risk Parity dispersion, frontier monotonicity tests
-│   └── test_risk_metrics.py    # VaR/CVaR inequalities, diversification ratio, Cholesky covariance preservation tests
+│   ├── test_backtester.py      # Look-ahead bias invariance, vol targeting, Rank IC, transaction cost drag tests
+│   ├── test_black_litterman.py # Zero-views prior identity, confidence monotonicity, relative tilt & PD covariance tests
+│   ├── test_data_loader.py     # Ticker normalization, MultiIndex extraction, SQLite round-trip & corporate action tests
+│   ├── test_optimizer.py       # Ledoit-Wolf shrinkage, simplex/box bounds, optimality, Risk Parity dispersion tests
+│   └── test_risk_metrics.py    # Gaussian & Student-t VaR/CVaR inequalities, stress replay & Cholesky tests
 ├── .streamlit/
 │   └── config.toml             # Streamlit theme and server config
 ├── pyproject.toml
@@ -81,7 +87,12 @@ Solved via `scipy.optimize.minimize` (SLSQP) with long-only (`>= 0`), full-inves
 - **Walk-Forward Out-of-Sample Optimizer Backtests:** Re-estimates Ledoit-Wolf covariance and optimal weights strictly on trailing 252-day returns at each rebalance date (eliminating in-sample hindsight).
 - **Causal Volatility-Targeting Overlay:** Optionally scales equity exposure against India T-Bill cash yield using strictly lagged 21-day realized volatility.
 
-### 5. Tail-Risk, Factor Efficacy & Stress Testing (`src/risk_analytics.py`, `src/factor_engine.py`)
+### 5. Black-Litterman Bayesian Allocation (`src/black_litterman.py`)
+- **Implied Market Equilibrium Prior:** Reverse-engineers equilibrium excess returns $\Pi = \delta \Sigma w_{\text{prior}}$ using Nifty 50-calibrated risk aversion $\delta$ and Ledoit-Wolf shrunk covariance $\Sigma$.
+- **Investor & Quant Factor Views:** Supports absolute views, relative outperformance views, and automated factor-implied relative pairs generated from live Multi-Factor Z-Scores, mapping view confidence $c \in (0, 1)$ to view uncertainty $\Omega = \text{diag}(P(\tau\Sigma)P^T)\cdot\frac{1-c}{c}$.
+- **Constrained Posterior Utility Maximization:** Solves for long-only, concentration-capped Black-Litterman weights and visualizes exact active tilts ($w_{BL} - w_{\text{prior}}$) alongside posterior return shifts.
+
+### 6. Tail-Risk, Factor Efficacy & Stress Testing (`src/risk_analytics.py`, `src/factor_engine.py`)
 - **Performance & Diagnostics:** CAGR, Volatility, Sharpe, Sortino, Calmar, Max Drawdown & Recovery Days, Monthly Return Heatmap (Year × Month + YTD), Rolling 126-day Beta, Alpha, Tracking Error, Information Ratio, and exportable CSV / Markdown tear sheets.
 - **Factor Efficacy (Rank IC & ICIR):** Evaluates causal Spearman Rank Information Coefficient and ICIR across 21D and 63D forward horizons.
 - **VaR & CVaR at 95% and 99%:** Historical empirical, Parametric Gaussian, **Gaussian Cholesky Monte Carlo**, and **Fat-Tail Multivariate Student-t Cholesky Monte Carlo** (configurable degrees of freedom) to capture equity crash-regime tail risk.
