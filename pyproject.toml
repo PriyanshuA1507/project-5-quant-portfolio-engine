@@ -1,0 +1,23 @@
+[project]
+name = "nse-quant-portfolio-engine"
+version = "1.0.0"
+description = "NSE multi-factor backtesting, Markowitz portfolio optimization, and Cholesky Monte Carlo VaR engine"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26.0,<3.0.0",
+    "pandas>=2.2.0,<3.0.0",
+    "scipy>=1.13.0,<2.0.0",
+    "yfinance>=0.2.50",
+    "plotly>=5.22.0",
+    "streamlit>=1.50.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-v --tb=short"

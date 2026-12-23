@@ -1,0 +1,817 @@
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+
+from src.backtester import (
+    BacktestConfig,
+    IndianTransactionCostModel,
+    compare_strategies,
+)
+from src.data_loader import (
+    BENCHMARK_TICKER,
+    DEFAULT_NSE_UNIVERSE,
+    SECTOR_MAP,
+    SURVIVORSHIP_BIAS_NOTICE,
+    MarketDataCache,
+    audit_price_series,
+    default_date_window,
+    normalize_ticker,
+)
+from src.factor_engine import FactorWeights
+from src.optimizer import OptimizationConstraints, compute_efficient_frontier
+from src.risk_analytics import (
+    compute_diversification_metrics,
+    compute_drawdown_metrics,
+    compute_historical_var_cvar,
+    compute_monte_carlo_var_cvar,
+    compute_parametric_var_cvar,
+    compute_rolling_beta,
+    compute_rolling_volatility,
+)
+
+DB_PATH = ROOT_DIR / "data" / "nse_market_cache.sqlite"
+
+STRATEGY_LABELS: dict[str, str] = {
+    "multi_factor": "Multi-Factor Composite",
+    "momentum": "12-1M Momentum",
+    "low_volatility": "Low Volatility",
+    "value": "Value (Earnings Yield)",
+    "quality": "Quality (ROE)",
+    "equal_weight": "Equal Weight Universe",
+}
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_market_dataset(
+    tickers: tuple[str, ...],
+    start_date: str,
+    end_date: str,
+    force_refresh: bool = False,
+) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame, pd.DataFrame]:
+    cache = MarketDataCache(db_path=DB_PATH)
+    all_symbols = [*tickers, BENCHMARK_TICKER]
+    prices_all = cache.fetch_and_cache_prices(
+        tickers=all_symbols,
+        start_date=start_date,
+        end_date=end_date,
+        force_refresh=force_refresh,
+    )
+    benchmark = (
+        prices_all[BENCHMARK_TICKER].dropna()
+        if BENCHMARK_TICKER in prices_all.columns
+        else pd.Series(dtype=float)
+    )
+    stock_cols = [t for t in tickers if t in prices_all.columns]
+    stock_prices = prices_all[stock_cols].dropna(how="all")
+    fundamentals = cache.fetch_and_cache_fundamentals(
+        tickers=stock_cols,
+        force_refresh=force_refresh,
+    )
+    status_df = cache.cache_status()
+    return stock_prices, benchmark, fundamentals, status_df
+
+
+def _format_pct(value: float | None) -> str:
+    if value is None or pd.isna(value):
+        return "N/A"
+    return f"{value * 100.0:.2f}%"
+
+
+def _format_num(value: float | None, digits: int = 2) -> str:
+    if value is None or pd.isna(value):
+        return "N/A"
+    return f"{value:.{digits}f}"
+
+
+def _build_strategy_summary_table(results: dict, bench_summary) -> pd.DataFrame:
+    rows: list[dict[str, object]] = []
+    for key, res in results.items():
+        net_s = res.net_summary
+        gross_s = res.gross_summary
+        ann_turnover = float(res.turnover_series.sum() / max(len(res.net_returns) / 252.0, 1e-6))
+        rows.append(
+            {
+                "Strategy": STRATEGY_LABELS.get(key, key),
+                "Net CAGR": net_s.cagr,
+                "Gross CAGR": gross_s.cagr,
+                "Cost Drag": gross_s.cagr - net_s.cagr,
+                "Ann. Volatility": net_s.annualized_volatility,
+                "Sharpe Ratio": net_s.sharpe_ratio,
+                "Sortino Ratio": net_s.sortino_ratio,
+                "Calmar Ratio": net_s.calmar_ratio,
+                "Max Drawdown": net_s.max_drawdown,
+                "Beta vs Nifty 50": net_s.beta,
+                "Info Ratio": net_s.information_ratio,
+                "Ann. Turnover": ann_turnover,
+            }
+        )
+    if bench_summary is not None:
+        rows.append(
+            {
+                "Strategy": "Nifty 50 (^NSEI)",
+                "Net CAGR": bench_summary.cagr,
+                "Gross CAGR": bench_summary.cagr,
+                "Cost Drag": 0.0,
+                "Ann. Volatility": bench_summary.annualized_volatility,
+                "Sharpe Ratio": bench_summary.sharpe_ratio,
+                "Sortino Ratio": bench_summary.sortino_ratio,
+                "Calmar Ratio": bench_summary.calmar_ratio,
+                "Max Drawdown": bench_summary.max_drawdown,
+                "Beta vs Nifty 50": 1.0,
+                "Info Ratio": 0.0,
+                "Ann. Turnover": 0.0,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _render_backtest_tab(
+    results: dict,
+    primary_strategy: str,
+) -> None:
+    primary = results[primary_strategy]
+    net_s = primary.net_summary
+    gross_s = primary.gross_summary
+
+    col1, col2, col3, col4, col5 = st.columns(5)
+    col1.metric("Net CAGR", _format_pct(net_s.cagr), delta=f"Gross {_format_pct(gross_s.cagr)}")
+    col2.metric("Sharpe Ratio", _format_num(net_s.sharpe_ratio), delta=f"Sortino {_format_num(net_s.sortino_ratio)}")
+    col3.metric("Max Drawdown", _format_pct(net_s.max_drawdown), delta=f"Calmar {_format_num(net_s.calmar_ratio)}")
+    col4.metric("Beta vs Nifty 50", _format_num(net_s.beta), delta=f"Alpha {_format_pct(net_s.alpha)}")
+    col5.metric(
+        "Annual Cost Drag",
+        _format_pct(gross_s.cagr - net_s.cagr),
+        delta=f"Rebalances: {len(primary.rebalance_dates)}",
+    )
+
+    eq_fig = go.Figure()
+    for key, res in results.items():
+        width = 3.0 if key == primary_strategy else 1.8
+        eq_fig.add_trace(
+            go.Scatter(
+                x=res.net_equity_curve.index,
+                y=res.net_equity_curve * 100.0,
+                mode="lines",
+                name=f"{STRATEGY_LABELS.get(key, key)} (Net)",
+                line={"width": width},
+            )
+        )
+    eq_fig.add_trace(
+        go.Scatter(
+            x=primary.gross_equity_curve.index,
+            y=primary.gross_equity_curve * 100.0,
+            mode="lines",
+            name=f"{STRATEGY_LABELS.get(primary_strategy, primary_strategy)} (Gross)",
+            line={"width": 1.8, "dash": "dot"},
+        )
+    )
+    if primary.benchmark_equity_curve is not None:
+        eq_fig.add_trace(
+            go.Scatter(
+                x=primary.benchmark_equity_curve.index,
+                y=primary.benchmark_equity_curve * 100.0,
+                mode="lines",
+                name="Nifty 50 (^NSEI)",
+                line={"width": 2.6, "color": "#F59E0B", "dash": "dash"},
+            )
+        )
+    eq_fig.update_layout(
+        title="Cumulative Wealth Index (Base = 100, Net of Indian Transaction Costs)",
+        xaxis_title="Date",
+        yaxis_title="Portfolio Value (INR Indexed to 100)",
+        hovermode="x unified",
+        height=460,
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0.0},
+    )
+    st.plotly_chart(eq_fig, width="stretch")
+
+    left_col, right_col = st.columns(2)
+    with left_col:
+        dd_primary = compute_drawdown_metrics(primary.net_returns)
+        dd_fig = go.Figure()
+        dd_fig.add_trace(
+            go.Scatter(
+                x=dd_primary.underwater_series.index,
+                y=dd_primary.underwater_series * 100.0,
+                fill="tozeroy",
+                name=STRATEGY_LABELS.get(primary_strategy, primary_strategy),
+                line={"color": "#EF4444"},
+            )
+        )
+        if primary.benchmark_returns is not None:
+            dd_bench = compute_drawdown_metrics(primary.benchmark_returns)
+            dd_fig.add_trace(
+                go.Scatter(
+                    x=dd_bench.underwater_series.index,
+                    y=dd_bench.underwater_series * 100.0,
+                    mode="lines",
+                    name="Nifty 50 (^NSEI)",
+                    line={"color": "#F59E0B", "dash": "dash"},
+                )
+            )
+        dd_fig.update_layout(
+            title="Underwater Drawdown Profile (%)",
+            xaxis_title="Date",
+            yaxis_title="Drawdown (%)",
+            hovermode="x unified",
+            height=360,
+        )
+        st.plotly_chart(dd_fig, width="stretch")
+
+    with right_col:
+        annual_strat = (1.0 + primary.net_returns).resample("YE").prod() - 1.0
+        cal_df = pd.DataFrame(
+            {
+                "Year": annual_strat.index.year.astype(str),
+                STRATEGY_LABELS.get(primary_strategy, primary_strategy): annual_strat.values * 100.0,
+            }
+        )
+        if primary.benchmark_returns is not None:
+            annual_bench = (1.0 + primary.benchmark_returns).resample("YE").prod() - 1.0
+            cal_df["Nifty 50 (^NSEI)"] = annual_bench.reindex(annual_strat.index).values * 100.0
+        cal_melted = cal_df.melt(id_vars="Year", var_name="Series", value_name="Return (%)")
+        cal_fig = px.bar(
+            cal_melted,
+            x="Year",
+            y="Return (%)",
+            color="Series",
+            barmode="group",
+            title="Calendar-Year Return Comparison (%)",
+            height=360,
+        )
+        st.plotly_chart(cal_fig, width="stretch")
+
+    st.subheader("Strategy Performance & Risk Comparison")
+    summary_df = _build_strategy_summary_table(results, primary.benchmark_summary)
+    st.dataframe(
+        summary_df.style.format(
+            {
+                "Net CAGR": "{:.2%}",
+                "Gross CAGR": "{:.2%}",
+                "Cost Drag": "{:.2%}",
+                "Ann. Volatility": "{:.2%}",
+                "Sharpe Ratio": "{:.2f}",
+                "Sortino Ratio": "{:.2f}",
+                "Calmar Ratio": "{:.2f}",
+                "Max Drawdown": "{:.2%}",
+                "Beta vs Nifty 50": "{:.2f}",
+                "Info Ratio": "{:.2f}",
+                "Ann. Turnover": "{:.1%}",
+            },
+            na_rep="N/A",
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+
+    if primary.latest_factor_snapshot is not None:
+        st.subheader(
+            f"Latest Factor Z-Scores & Active Holdings (As of {primary.latest_factor_snapshot.as_of_date.date()})"
+        )
+        latest_w = primary.weights_history.iloc[-1]
+        snap_df = primary.latest_factor_snapshot.z_scores.copy()
+        snap_df["composite_score"] = primary.latest_factor_snapshot.composite_score
+        snap_df["active_weight"] = latest_w.reindex(snap_df.index).fillna(0.0)
+        snap_df["sector"] = [SECTOR_MAP.get(t, "Other") for t in snap_df.index]
+        snap_df = snap_df.sort_values("active_weight", ascending=False)
+        st.dataframe(
+            snap_df.style.format(
+                {
+                    "momentum": "{:+.2f}",
+                    "low_volatility": "{:+.2f}",
+                    "value": "{:+.2f}",
+                    "quality": "{:+.2f}",
+                    "composite_score": "{:+.2f}",
+                    "active_weight": "{:.2%}",
+                },
+                na_rep="N/A",
+            ),
+            width="stretch",
+        )
+
+
+def _render_optimizer_tab(
+    stock_prices: pd.DataFrame,
+    max_weight: float,
+    risk_free_rate: float,
+) -> dict[str, pd.Series]:
+    returns = stock_prices.pct_change(fill_method=None).dropna(how="any")
+    n_assets = returns.shape[1]
+    effective_cap = max(max_weight, 1.0 / max(n_assets, 1) + 0.01)
+    if effective_cap > max_weight:
+        st.info(
+            f"Adjusted single-stock cap to {effective_cap:.1%} so {n_assets} assets can satisfy full investment."
+        )
+
+    constraints = OptimizationConstraints(
+        min_weight=0.0,
+        max_weight=min(1.0, effective_cap),
+        risk_free_rate=risk_free_rate,
+        covariance_shrinkage=0.05,
+    )
+    ef = compute_efficient_frontier(returns=returns, constraints=constraints, n_points=35)
+
+    ef_fig = go.Figure()
+    if not ef.frontier_points.empty:
+        ef_fig.add_trace(
+            go.Scatter(
+                x=ef.frontier_points["volatility"] * 100.0,
+                y=ef.frontier_points["expected_return"] * 100.0,
+                mode="lines",
+                name="Efficient Frontier",
+                line={"color": "#38BDF8", "width": 3.0},
+            )
+        )
+    ef_fig.add_trace(
+        go.Scatter(
+            x=ef.asset_metrics["volatility"] * 100.0,
+            y=ef.asset_metrics["expected_return"] * 100.0,
+            mode="markers+text",
+            text=[t.replace(".NS", "") for t in ef.asset_metrics["ticker"]],
+            textposition="top center",
+            textfont={"size": 9},
+            name="Individual NSE Stocks",
+            marker={"size": 7, "color": "#94A3B8", "opacity": 0.75},
+        )
+    )
+    special_portfolios = [
+        (ef.max_sharpe, "#22C55E", "star", 15),
+        (ef.min_variance, "#F59E0B", "diamond", 13),
+        (ef.risk_parity, "#A855F7", "triangle-up", 13),
+        (ef.equal_weight, "#EC4899", "circle", 11),
+    ]
+    for port, color, symbol, size in special_portfolios:
+        ef_fig.add_trace(
+            go.Scatter(
+                x=[port.volatility * 100.0],
+                y=[port.expected_return * 100.0],
+                mode="markers",
+                name=f"{port.strategy} (Sharpe {port.sharpe_ratio:.2f})",
+                marker={"size": size, "color": color, "symbol": symbol, "line": {"width": 1.5, "color": "#FFFFFF"}},
+            )
+        )
+    ef_fig.update_layout(
+        title="Markowitz Mean-Variance Efficient Frontier (Annualized)",
+        xaxis_title="Annualized Volatility (%)",
+        yaxis_title="Expected Annualized Return (%)",
+        height=470,
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0.0},
+    )
+    st.plotly_chart(ef_fig, width="stretch")
+
+    portfolios = {
+        "Maximum Sharpe": ef.max_sharpe,
+        "Minimum Variance": ef.min_variance,
+        "Risk Parity": ef.risk_parity,
+        "Equal Weight": ef.equal_weight,
+    }
+    selected_name = st.selectbox("Inspect Optimized Portfolio Allocation", list(portfolios.keys()))
+    chosen = portfolios[selected_name]
+    div_metrics = compute_diversification_metrics(returns, chosen.weights)
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Expected Return", _format_pct(chosen.expected_return))
+    c2.metric("Portfolio Volatility", _format_pct(chosen.volatility))
+    c3.metric("Sharpe Ratio", _format_num(chosen.sharpe_ratio))
+    c4.metric(
+        "Diversification Ratio",
+        _format_num(div_metrics["diversification_ratio"]),
+        delta=f"Vol Saved: {_format_pct(div_metrics['volatility_reduction'])}",
+    )
+
+    active_weights = chosen.weights[chosen.weights > 1e-4].sort_values(ascending=True)
+    w_col, s_col = st.columns(2)
+    with w_col:
+        w_fig = go.Figure(
+            go.Bar(
+                x=active_weights.values * 100.0,
+                y=[t.replace(".NS", "") for t in active_weights.index],
+                orientation="h",
+                marker_color="#3B82F6",
+            )
+        )
+        w_fig.update_layout(
+            title=f"{selected_name} — Stock Weights (%)",
+            xaxis_title="Weight (%)",
+            height=380,
+        )
+        st.plotly_chart(w_fig, width="stretch")
+
+    with s_col:
+        sector_series = pd.Series(
+            {t: SECTOR_MAP.get(t, "Other") for t in chosen.weights.index}
+        )
+        sector_weights = chosen.weights.groupby(sector_series).sum()
+        sector_weights = sector_weights[sector_weights > 1e-4].sort_values(ascending=False)
+        s_fig = px.pie(
+            names=sector_weights.index,
+            values=sector_weights.values * 100.0,
+            hole=0.45,
+            title=f"{selected_name} — Sector Allocation (%)",
+            height=380,
+        )
+        st.plotly_chart(s_fig, width="stretch")
+
+    rc_pct = (chosen.risk_contributions / max(chosen.risk_contributions.sum(), 1e-12)) * 100.0
+    compare_rc = pd.DataFrame(
+        {
+            "Ticker": [t.replace(".NS", "") for t in chosen.weights.index],
+            "Capital Weight (%)": chosen.weights.values * 100.0,
+            "Risk Contribution (%)": rc_pct.values,
+        }
+    )
+    compare_rc = compare_rc[compare_rc["Capital Weight (%)"] > 0.1].sort_values(
+        "Risk Contribution (%)", ascending=False
+    )
+    rc_melted = compare_rc.melt(id_vars="Ticker", var_name="Metric", value_name="Share (%)")
+    rc_fig = px.bar(
+        rc_melted,
+        x="Ticker",
+        y="Share (%)",
+        color="Metric",
+        barmode="group",
+        title=f"{selected_name} — Capital Weight vs. Marginal Risk Contribution",
+        height=350,
+    )
+    st.plotly_chart(rc_fig, width="stretch")
+
+    return {name: obj.weights for name, obj in portfolios.items()}
+
+
+def _render_risk_tab(
+    stock_prices: pd.DataFrame,
+    benchmark_prices: pd.Series,
+    optimized_weights: dict[str, pd.Series],
+    primary_backtest,
+    horizon_days: int,
+    n_simulations: int,
+) -> None:
+    asset_returns = stock_prices.pct_change(fill_method=None).dropna(how="any")
+    target_choices = list(optimized_weights.keys()) + ["Latest Factor Strategy Holdings"]
+    selected_port = st.selectbox("Portfolio for Tail-Risk & Monte Carlo Stress Test", target_choices)
+    if selected_port == "Latest Factor Strategy Holdings":
+        weights = primary_backtest.weights_history.iloc[-1].reindex(asset_returns.columns).fillna(0.0)
+        port_returns = primary_backtest.net_returns
+    else:
+        weights = optimized_weights[selected_port].reindex(asset_returns.columns).fillna(0.0)
+        port_returns = pd.Series(
+            asset_returns.to_numpy(dtype=float) @ weights.to_numpy(dtype=float),
+            index=asset_returns.index,
+            name=selected_port,
+        )
+
+    hist_95 = compute_historical_var_cvar(port_returns, confidence_level=0.95, horizon_days=horizon_days)
+    hist_99 = compute_historical_var_cvar(port_returns, confidence_level=0.99, horizon_days=horizon_days)
+    param_95 = compute_parametric_var_cvar(port_returns, confidence_level=0.95, horizon_days=horizon_days)
+    param_99 = compute_parametric_var_cvar(port_returns, confidence_level=0.99, horizon_days=horizon_days)
+    mc_res = compute_monte_carlo_var_cvar(
+        asset_returns=asset_returns,
+        weights=weights,
+        horizon_days=horizon_days,
+        n_simulations=n_simulations,
+        seed=42,
+    )
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(f"MC VaR 95% ({horizon_days}D)", _format_pct(mc_res.var_95))
+    k2.metric(f"MC CVaR 95% ({horizon_days}D)", _format_pct(mc_res.cvar_95))
+    k3.metric(f"MC VaR 99% ({horizon_days}D)", _format_pct(mc_res.var_99))
+    k4.metric(f"MC CVaR 99% ({horizon_days}D)", _format_pct(mc_res.cvar_99))
+
+    var_table = pd.DataFrame(
+        [
+            {
+                "Method": "Historical Simulation",
+                "95% VaR": hist_95.var,
+                "95% CVaR (ES)": hist_95.cvar,
+                "99% VaR": hist_99.var,
+                "99% CVaR (ES)": hist_99.cvar,
+            },
+            {
+                "Method": "Parametric (Gaussian)",
+                "95% VaR": param_95.var,
+                "95% CVaR (ES)": param_95.cvar,
+                "99% VaR": param_99.var,
+                "99% CVaR (ES)": param_99.cvar,
+            },
+            {
+                "Method": f"Cholesky Monte Carlo ({n_simulations:,} paths)",
+                "95% VaR": mc_res.var_95,
+                "95% CVaR (ES)": mc_res.cvar_95,
+                "99% VaR": mc_res.var_99,
+                "99% CVaR (ES)": mc_res.cvar_99,
+            },
+        ]
+    )
+    st.dataframe(
+        var_table.style.format(
+            {
+                "95% VaR": "{:.2%}",
+                "95% CVaR (ES)": "{:.2%}",
+                "99% VaR": "{:.2%}",
+                "99% CVaR (ES)": "{:.2%}",
+            }
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+
+    sim_pct = mc_res.simulated_returns * 100.0
+    hist_fig = go.Figure()
+    hist_fig.add_trace(
+        go.Histogram(
+            x=sim_pct,
+            nbinsx=80,
+            name="Simulated Portfolio Returns",
+            marker_color="#3B82F6",
+            opacity=0.75,
+        )
+    )
+    markers = [
+        (-mc_res.var_95 * 100.0, "95% VaR", "#F59E0B", "dash"),
+        (-mc_res.cvar_95 * 100.0, "95% CVaR", "#F97316", "dot"),
+        (-mc_res.var_99 * 100.0, "99% VaR", "#EF4444", "dash"),
+        (-mc_res.cvar_99 * 100.0, "99% CVaR", "#B91C1C", "solid"),
+    ]
+    for x_pos, label, color, dash in markers:
+        hist_fig.add_vline(
+            x=x_pos,
+            line_width=2,
+            line_dash=dash,
+            line_color=color,
+            annotation_text=f"{label}: {abs(x_pos):.2f}%",
+            annotation_position="top left",
+        )
+    hist_fig.update_layout(
+        title=f"Cholesky-Correlated Monte Carlo {horizon_days}-Day Return Distribution ({n_simulations:,} Paths)",
+        xaxis_title=f"{horizon_days}-Day Portfolio Return (%)",
+        yaxis_title="Simulation Frequency",
+        height=420,
+    )
+    st.plotly_chart(hist_fig, width="stretch")
+
+    c_left, c_right = st.columns(2)
+    with c_left:
+        if not benchmark_prices.empty:
+            bench_ret = benchmark_prices.pct_change(fill_method=None).dropna()
+            r_beta = compute_rolling_beta(port_returns, bench_ret, window=126)
+            beta_fig = go.Figure()
+            beta_fig.add_trace(
+                go.Scatter(
+                    x=r_beta.index,
+                    y=r_beta.values,
+                    mode="lines",
+                    name="126-Day Rolling Beta",
+                    line={"color": "#38BDF8", "width": 2.2},
+                )
+            )
+            beta_fig.add_hline(y=1.0, line_dash="dash", line_color="#94A3B8")
+            beta_fig.update_layout(
+                title="126-Day Rolling Beta vs. Nifty 50 (^NSEI)",
+                xaxis_title="Date",
+                yaxis_title="Beta",
+                height=350,
+            )
+            st.plotly_chart(beta_fig, width="stretch")
+
+    with c_right:
+        r_vol = compute_rolling_volatility(port_returns, window=63)
+        vol_fig = go.Figure()
+        vol_fig.add_trace(
+            go.Scatter(
+                x=r_vol.index,
+                y=r_vol.values * 100.0,
+                mode="lines",
+                name="Portfolio 63D Vol",
+                line={"color": "#A855F7", "width": 2.2},
+            )
+        )
+        if not benchmark_prices.empty:
+            b_vol = compute_rolling_volatility(benchmark_prices.pct_change(fill_method=None).dropna(), window=63)
+            vol_fig.add_trace(
+                go.Scatter(
+                    x=b_vol.index,
+                    y=b_vol.values * 100.0,
+                    mode="lines",
+                    name="Nifty 50 63D Vol",
+                    line={"color": "#F59E0B", "dash": "dash"},
+                )
+            )
+        vol_fig.update_layout(
+            title="63-Day Rolling Annualized Volatility (%)",
+            xaxis_title="Date",
+            yaxis_title="Volatility (%)",
+            height=350,
+        )
+        st.plotly_chart(vol_fig, width="stretch")
+
+    corr_matrix = asset_returns.corr()
+    short_names = [c.replace(".NS", "") for c in corr_matrix.columns]
+    corr_fig = px.imshow(
+        corr_matrix.to_numpy(),
+        x=short_names,
+        y=short_names,
+        color_continuous_scale="RdBu_r",
+        zmin=-1.0,
+        zmax=1.0,
+        title="NSE Universe Pairwise Daily Return Correlation Matrix",
+        height=520,
+    )
+    st.plotly_chart(corr_fig, width="stretch")
+
+
+def _render_audit_tab(
+    stock_prices: pd.DataFrame,
+    status_df: pd.DataFrame,
+    cost_model: IndianTransactionCostModel,
+) -> None:
+    st.warning(SURVIVORSHIP_BIAS_NOTICE)
+    audit = audit_price_series(stock_prices, jump_threshold=0.30)
+
+    a1, a2, a3 = st.columns(3)
+    a1.metric("Tickers Audited", audit.total_tickers)
+    a2.metric("Trading Days Loaded", audit.total_trading_days)
+    a3.metric("Extreme Daily Moves (>=30%)", len(audit.anomalies))
+
+    st.subheader("Indian Delivery Equity Transaction Cost Model")
+    cost_df = pd.DataFrame(
+        [
+            {"Component": "Brokerage", "Buy (bps)": cost_model.brokerage_bps, "Sell (bps)": cost_model.brokerage_bps},
+            {"Component": "Securities Transaction Tax (STT)", "Buy (bps)": cost_model.stt_bps, "Sell (bps)": cost_model.stt_bps},
+            {"Component": "Exchange + SEBI + GST", "Buy (bps)": cost_model.exchange_sebi_gst_bps, "Sell (bps)": cost_model.exchange_sebi_gst_bps},
+            {"Component": "Stamp Duty", "Buy (bps)": cost_model.stamp_duty_buy_bps, "Sell (bps)": 0.0},
+            {"Component": "Market Impact / Slippage", "Buy (bps)": cost_model.slippage_bps, "Sell (bps)": cost_model.slippage_bps},
+            {
+                "Component": "Total Effective Cost",
+                "Buy (bps)": cost_model.buy_cost_rate * 10000.0,
+                "Sell (bps)": cost_model.sell_cost_rate * 10000.0,
+            },
+        ]
+    )
+    st.dataframe(cost_df, width="stretch", hide_index=True)
+
+    if audit.anomalies:
+        st.subheader("Corporate Action / Extreme Return Flags")
+        anom_df = pd.DataFrame(
+            [
+                {
+                    "Ticker": item.ticker,
+                    "Date": item.event_date.strftime("%Y-%m-%d"),
+                    "Daily Return": item.daily_return,
+                    "Prev Close": item.previous_close,
+                    "Close": item.close,
+                    "Note": item.reason,
+                }
+                for item in audit.anomalies
+            ]
+        )
+        st.dataframe(
+            anom_df.style.format({"Daily Return": "{:+.2%}", "Prev Close": "{:.2f}", "Close": "{:.2f}"}),
+            width="stretch",
+            hide_index=True,
+        )
+
+    st.subheader("SQLite Local Market Cache Status")
+    st.dataframe(status_df, width="stretch", hide_index=True)
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="NSE Quant Portfolio & Risk Engine",
+        page_icon="📈",
+        layout="wide",
+    )
+    st.title("NSE Quantitative Portfolio Optimization & Risk Analytics Engine")
+    st.caption(
+        "Multi-Factor Backtesting (12-1M Momentum, Low Volatility, Value, Quality) | "
+        "Markowitz Efficient Frontier & Risk Parity | Cholesky Monte Carlo VaR & CVaR"
+    )
+
+    default_start, default_end = default_date_window(years=7)
+
+    with st.sidebar:
+        st.header("Universe & Backtest Controls")
+        selected_tickers = st.multiselect(
+            "NSE Equity Universe (.NS)",
+            options=list(DEFAULT_NSE_UNIVERSE),
+            default=list(DEFAULT_NSE_UNIVERSE[:20]),
+        )
+        custom_input = st.text_input("Add Custom NSE Tickers (comma-separated)", value="")
+        if custom_input.strip():
+            extras = [normalize_ticker(x) for x in custom_input.split(",") if x.strip()]
+            selected_tickers = list(dict.fromkeys([*selected_tickers, *extras]))
+
+        years_window = st.slider("Historical Window (Years)", min_value=3, max_value=10, value=7)
+        start_date, end_date = default_date_window(years=years_window)
+
+        primary_strategy = st.selectbox(
+            "Primary Factor Strategy",
+            options=list(STRATEGY_LABELS.keys()),
+            format_func=lambda k: STRATEGY_LABELS[k],
+            index=0,
+        )
+        rebalance_freq = st.radio("Rebalance Frequency", options=["Q", "M"], format_func=lambda x: "Quarterly" if x == "Q" else "Monthly", horizontal=True)
+        top_n = st.slider("Top-N Factor Holdings", min_value=5, max_value=min(20, max(5, len(selected_tickers))), value=min(10, max(5, len(selected_tickers))))
+        weighting_method = st.selectbox(
+            "Factor Portfolio Weighting",
+            options=["equal", "rank", "inverse_volatility", "min_variance", "max_sharpe", "risk_parity"],
+            index=0,
+        )
+        max_weight = st.slider("Single-Stock Weight Cap (%)", min_value=10, max_value=40, value=15) / 100.0
+        risk_free_rate = st.slider("India Risk-Free Rate (%)", min_value=4.0, max_value=9.0, value=6.5, step=0.25) / 100.0
+
+        st.divider()
+        st.header("Indian Transaction Costs (bps)")
+        brokerage_bps = st.number_input("Brokerage (bps)", min_value=0.0, max_value=50.0, value=3.0, step=0.5)
+        stt_bps = st.number_input("STT Delivery (bps)", min_value=0.0, max_value=50.0, value=10.0, step=1.0)
+        slippage_bps = st.number_input("Slippage (bps)", min_value=0.0, max_value=50.0, value=5.0, step=1.0)
+
+        st.divider()
+        st.header("Monte Carlo VaR Settings")
+        horizon_days = st.selectbox("VaR Horizon (Trading Days)", options=[1, 5, 10, 21], index=0)
+        n_simulations = st.select_slider("Monte Carlo Paths", options=[2500, 5000, 10000, 25000], value=10000)
+
+        refresh_clicked = st.button("Refresh SQLite Cache from Yahoo Finance", width="stretch")
+
+    if len(selected_tickers) < 5:
+        st.error("Select at least 5 NSE tickers to run multi-factor backtests and optimization.")
+        return
+
+    if refresh_clicked:
+        load_market_dataset.clear()
+
+    with st.spinner("Loading NSE OHLCV prices and fundamentals from SQLite cache / Yahoo Finance..."):
+        stock_prices, benchmark_prices, fundamentals, status_df = load_market_dataset(
+            tickers=tuple(selected_tickers),
+            start_date=start_date,
+            end_date=end_date,
+            force_refresh=refresh_clicked,
+        )
+
+    if stock_prices.empty or stock_prices.shape[0] < 270:
+        st.error("Insufficient price history retrieved. Check network access or widen the date window.")
+        return
+
+    cost_model = IndianTransactionCostModel(
+        brokerage_bps=float(brokerage_bps),
+        stt_bps=float(stt_bps),
+        slippage_bps=float(slippage_bps),
+    )
+    base_cfg = BacktestConfig(
+        strategy=primary_strategy,
+        rebalance_frequency=rebalance_freq,
+        top_n=top_n,
+        weighting_method=weighting_method,
+        max_weight=max_weight,
+        risk_free_rate=risk_free_rate,
+        cost_model=cost_model,
+        factor_weights=FactorWeights(),
+    )
+
+    with st.spinner("Running causal multi-factor backtests..."):
+        strategy_results = compare_strategies(
+            prices=stock_prices,
+            benchmark_prices=benchmark_prices if not benchmark_prices.empty else None,
+            fundamentals=fundamentals if not fundamentals.empty else None,
+            base_config=base_cfg,
+        )
+
+    tab1, tab2, tab3, tab4 = st.tabs(
+        [
+            "Factor Backtest",
+            "Markowitz & Risk Parity",
+            "Tail Risk & Monte Carlo VaR",
+            "Data Audit & Methodology",
+        ]
+    )
+
+    with tab1:
+        _render_backtest_tab(strategy_results, primary_strategy)
+    with tab2:
+        optimized_weights = _render_optimizer_tab(stock_prices, max_weight, risk_free_rate)
+    with tab3:
+        _render_risk_tab(
+            stock_prices=stock_prices,
+            benchmark_prices=benchmark_prices,
+            optimized_weights=optimized_weights,
+            primary_backtest=strategy_results[primary_strategy],
+            horizon_days=int(horizon_days),
+            n_simulations=int(n_simulations),
+        )
+    with tab4:
+        _render_audit_tab(stock_prices, status_df, cost_model)
+
+
+if __name__ == "__main__":
+    main()
