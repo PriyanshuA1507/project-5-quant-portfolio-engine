@@ -13,6 +13,25 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from app.ui_theme import (
+    GROWW_AMBER,
+    GROWW_CORAL,
+    GROWW_INDIGO,
+    GROWW_MINT,
+    GROWW_MUTED,
+    GROWW_PURPLE,
+    GROWW_SKY,
+    KPICardData,
+    apply_groww_plotly_theme,
+    inject_groww_styles,
+    render_glossary_expander,
+    render_hero_header,
+    render_insight_callout,
+    render_kpi_grid,
+    render_market_pulse_strip,
+    render_section_header,
+    render_stock_header_card,
+)
 from src.backtester import (
     BacktestConfig,
     IndianTransactionCostModel,
@@ -102,10 +121,11 @@ def load_market_dataset(
     return stock_prices, benchmark, fundamentals, status_df
 
 
-def _format_pct(value: float | None) -> str:
+def _format_pct(value: float | None, signed: bool = False) -> str:
     if value is None or pd.isna(value):
         return "N/A"
-    return f"{value * 100.0:.2f}%"
+    fmt = "{:+.2f}%" if signed else "{:.2f}%"
+    return fmt.format(value * 100.0)
 
 
 def _format_num(value: float | None, digits: int = 2) -> str:
@@ -202,6 +222,77 @@ def _build_markdown_tearsheet(primary_label: str, primary, summary_df: pd.DataFr
     return "\n".join(lines)
 
 
+def _build_market_pulse_cards(
+    stock_prices: pd.DataFrame,
+    benchmark_prices: pd.Series,
+    strategy_results: dict,
+) -> list[dict[str, str]]:
+    pulse: list[dict[str, str]] = []
+    if stock_prices.shape[0] > 252:
+        ret_1y = (stock_prices.iloc[-1] / stock_prices.iloc[-253]) - 1.0
+        ret_1y = ret_1y.dropna()
+        if not ret_1y.empty:
+            top_ticker = str(ret_1y.idxmax())
+            top_ret = float(ret_1y.loc[top_ticker])
+            pulse.append(
+                {
+                    "tag": "Top 1Y NSE Leader",
+                    "badge": _format_pct(top_ret, signed=True),
+                    "tone": "pos" if top_ret >= 0.0 else "neg",
+                    "title": top_ticker.replace(".NS", ""),
+                    "value": f"₹{float(stock_prices[top_ticker].iloc[-1]):,.2f}",
+                    "sub": f"Sector: {SECTOR_MAP.get(top_ticker, 'NSE Equity')}",
+                }
+            )
+
+    ann_vol = stock_prices.pct_change(fill_method=None).iloc[-252:].std(ddof=1) * np.sqrt(252.0)
+    ann_vol = ann_vol.dropna()
+    if not ann_vol.empty:
+        calm_ticker = str(ann_vol.idxmin())
+        calm_v = float(ann_vol.loc[calm_ticker])
+        pulse.append(
+            {
+                "tag": "Most Defensive (1Y Vol)",
+                "badge": f"{calm_v * 100.0:.1f}% Vol",
+                "tone": "neutral",
+                "title": calm_ticker.replace(".NS", ""),
+                "value": f"₹{float(stock_prices[calm_ticker].iloc[-1]):,.2f}",
+                "sub": f"Sector: {SECTOR_MAP.get(calm_ticker, 'NSE Equity')}",
+            }
+        )
+
+    best_key = max(strategy_results.keys(), key=lambda k: strategy_results[k].net_summary.sharpe_ratio)
+    best_res = strategy_results[best_key]
+    pulse.append(
+        {
+            "tag": "Highest Risk-Adjusted",
+            "badge": f"Sharpe {best_res.net_summary.sharpe_ratio:.2f}",
+            "tone": "pos",
+            "title": STRATEGY_LABELS.get(best_key, best_key),
+            "value": f"{best_res.net_summary.cagr * 100.0:.2f}% CAGR",
+            "sub": f"Max DD: {best_res.net_summary.max_drawdown * 100.0:.1f}% (Net of costs)",
+        }
+    )
+
+    if not benchmark_prices.empty:
+        bench_1y = (
+            float(benchmark_prices.iloc[-1] / benchmark_prices.iloc[-253] - 1.0)
+            if benchmark_prices.shape[0] > 252
+            else None
+        )
+        pulse.append(
+            {
+                "tag": "Benchmark Index",
+                "badge": _format_pct(bench_1y, signed=True) + " (1Y)" if bench_1y is not None else "Live",
+                "tone": "pos" if (bench_1y or 0.0) >= 0.0 else "neg",
+                "title": "Nifty 50 (^NSEI)",
+                "value": f"{float(benchmark_prices.iloc[-1]):,.1f}",
+                "sub": "Indian large-cap market baseline",
+            }
+        )
+    return pulse
+
+
 def _render_backtest_tab(
     results: dict,
     primary_strategy: str,
@@ -209,28 +300,78 @@ def _render_backtest_tab(
     primary = results[primary_strategy]
     net_s = primary.net_summary
     gross_s = primary.gross_summary
+    bench_s = primary.benchmark_summary
+    strat_name = STRATEGY_LABELS.get(primary_strategy, primary_strategy)
 
-    col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("Net CAGR", _format_pct(net_s.cagr), delta=f"Gross {_format_pct(gross_s.cagr)}")
-    col2.metric("Sharpe Ratio", _format_num(net_s.sharpe_ratio), delta=f"Sortino {_format_num(net_s.sortino_ratio)}")
-    col3.metric("Max Drawdown", _format_pct(net_s.max_drawdown), delta=f"Calmar {_format_num(net_s.calmar_ratio)}")
-    col4.metric("Beta vs Nifty 50", _format_num(net_s.beta), delta=f"Alpha {_format_pct(net_s.alpha)}")
-    col5.metric(
-        "Avg Equity Exposure",
-        _format_pct(float(primary.equity_exposure_series.mean())),
-        delta=f"Cost Drag: {_format_pct(gross_s.cagr - net_s.cagr)}",
+    if bench_s is not None:
+        spread = net_s.cagr - bench_s.cagr
+        verdict = "outperformed" if spread >= 0.0 else "trailed"
+        tone = "mint" if spread >= 0.0 else "coral"
+        render_insight_callout(
+            title=f"Plain-English Takeaway — {strat_name}",
+            body=(
+                f"{strat_name} delivered {net_s.cagr:.2%} annualized return after Indian delivery taxes & slippage, "
+                f"which {verdict} Nifty 50 ({bench_s.cagr:.2%}) by {spread:+.2%}/yr. "
+                f"Its risk-adjusted Sharpe Ratio is {net_s.sharpe_ratio:.2f} (vs. {bench_s.sharpe_ratio:.2f} for Nifty 50) "
+                f"with a worst peak-to-trough drop of {net_s.max_drawdown:.2%} and market sensitivity (Beta) of {_format_num(net_s.beta)}."
+            ),
+            tone=tone,
+        )
+
+    render_kpi_grid(
+        [
+            KPICardData(
+                label="Net Annual Return (CAGR)",
+                value=_format_pct(net_s.cagr),
+                delta=f"Gross {_format_pct(gross_s.cagr)}",
+                delta_tone="pos" if net_s.cagr >= 0.0 else "neg",
+                subtitle="Compounded yearly return after brokerage, STT, stamp duty & slippage.",
+            ),
+            KPICardData(
+                label="Sharpe / Sortino",
+                value=_format_num(net_s.sharpe_ratio),
+                delta=f"Sortino {_format_num(net_s.sortino_ratio)}",
+                delta_tone="pos" if net_s.sharpe_ratio >= 0.6 else "neutral",
+                subtitle="Excess return above India T-Bill per unit of total (or downside) risk.",
+            ),
+            KPICardData(
+                label="Max Drawdown",
+                value=_format_pct(net_s.max_drawdown),
+                delta=f"Calmar {_format_num(net_s.calmar_ratio)}",
+                delta_tone="neg",
+                subtitle="Largest historical peak-to-trough decline experienced by the portfolio.",
+            ),
+            KPICardData(
+                label="Beta & Annual Alpha",
+                value=_format_num(net_s.beta),
+                delta=f"Alpha {_format_pct(net_s.alpha, signed=True)}",
+                delta_tone="pos" if (net_s.alpha or 0.0) >= 0.0 else "neg",
+                subtitle="Beta < 1 means smoother swings than Nifty 50; positive Alpha is stock-selection edge.",
+            ),
+            KPICardData(
+                label="Cost Drag & Exposure",
+                value=_format_pct(gross_s.cagr - net_s.cagr),
+                delta=f"Eq {float(primary.equity_exposure_series.mean()) * 100.0:.0f}%",
+                delta_tone="neutral",
+                subtitle=f"Annual trading drag across {len(primary.rebalance_dates)} causal rebalances.",
+            ),
+        ]
     )
 
+    render_section_header(
+        "Growth of ₹100 Invested (Cumulative Wealth Curve)",
+        "Compare how ₹100 grows across each quantitative factor strategy versus Nifty 50, strictly preventing look-ahead bias.",
+    )
     eq_fig = go.Figure()
     for key, res in results.items():
-        width = 3.0 if key == primary_strategy else 1.8
+        is_primary = key == primary_strategy
         eq_fig.add_trace(
             go.Scatter(
                 x=res.net_equity_curve.index,
                 y=res.net_equity_curve * 100.0,
                 mode="lines",
                 name=f"{STRATEGY_LABELS.get(key, key)} (Net)",
-                line={"width": width},
+                line={"width": 3.2 if is_primary else 1.7, "color": GROWW_MINT if is_primary else None},
             )
         )
     eq_fig.add_trace(
@@ -238,8 +379,8 @@ def _render_backtest_tab(
             x=primary.gross_equity_curve.index,
             y=primary.gross_equity_curve * 100.0,
             mode="lines",
-            name=f"{STRATEGY_LABELS.get(primary_strategy, primary_strategy)} (Gross)",
-            line={"width": 1.8, "dash": "dot"},
+            name=f"{strat_name} (Before Costs)",
+            line={"width": 1.6, "dash": "dot", "color": GROWW_SKY},
         )
     )
     if primary.benchmark_equity_curve is not None:
@@ -249,16 +390,16 @@ def _render_backtest_tab(
                 y=primary.benchmark_equity_curve * 100.0,
                 mode="lines",
                 name="Nifty 50 (^NSEI)",
-                line={"width": 2.6, "color": "#F59E0B", "dash": "dash"},
+                line={"width": 2.4, "color": GROWW_AMBER, "dash": "dash"},
             )
         )
-    eq_fig.update_layout(
-        title="Cumulative Wealth Index (Base = 100, Net of Indian Transaction Costs)",
+    apply_groww_plotly_theme(
+        eq_fig,
+        title="Cumulative Wealth Index (₹100 Base, Net of Indian Delivery Costs)",
         xaxis_title="Date",
-        yaxis_title="Portfolio Value (INR Indexed to 100)",
-        hovermode="x unified",
-        height=460,
-        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0.0},
+        yaxis_title="Portfolio Value (₹)",
+        height=470,
+        show_range_selector=True,
     )
     st.plotly_chart(eq_fig, width="stretch")
 
@@ -271,8 +412,9 @@ def _render_backtest_tab(
                 x=dd_primary.underwater_series.index,
                 y=dd_primary.underwater_series * 100.0,
                 fill="tozeroy",
-                name=STRATEGY_LABELS.get(primary_strategy, primary_strategy),
-                line={"color": "#EF4444"},
+                fillcolor="rgba(235, 91, 60, 0.18)",
+                name=strat_name,
+                line={"color": GROWW_CORAL, "width": 2.0},
             )
         )
         if primary.benchmark_returns is not None:
@@ -283,28 +425,28 @@ def _render_backtest_tab(
                     y=dd_bench.underwater_series * 100.0,
                     mode="lines",
                     name="Nifty 50 (^NSEI)",
-                    line={"color": "#F59E0B", "dash": "dash"},
+                    line={"color": GROWW_AMBER, "dash": "dash", "width": 1.8},
                 )
             )
-        dd_fig.update_layout(
-            title="Underwater Drawdown Profile (%)",
+        apply_groww_plotly_theme(
+            dd_fig,
+            title="Pain Chart — Underwater Drawdown (% Below Peak)",
             xaxis_title="Date",
             yaxis_title="Drawdown (%)",
-            hovermode="x unified",
             height=360,
         )
         st.plotly_chart(dd_fig, width="stretch")
 
     with right_col:
-        annual_strat = (1.0 + primary.net_returns).resample("YE").prod() - 1.0
+        annual_strat = (1.0 + primary.net_returns).groupby(primary.net_returns.index.year).prod() - 1.0
         cal_df = pd.DataFrame(
             {
-                "Year": annual_strat.index.year.astype(str),
-                STRATEGY_LABELS.get(primary_strategy, primary_strategy): annual_strat.values * 100.0,
+                "Year": annual_strat.index.astype(str),
+                strat_name: annual_strat.values * 100.0,
             }
         )
         if primary.benchmark_returns is not None:
-            annual_bench = (1.0 + primary.benchmark_returns).resample("YE").prod() - 1.0
+            annual_bench = (1.0 + primary.benchmark_returns).groupby(primary.benchmark_returns.index.year).prod() - 1.0
             cal_df["Nifty 50 (^NSEI)"] = annual_bench.reindex(annual_strat.index).values * 100.0
         cal_melted = cal_df.melt(id_vars="Year", var_name="Series", value_name="Return (%)")
         cal_fig = px.bar(
@@ -313,24 +455,39 @@ def _render_backtest_tab(
             y="Return (%)",
             color="Series",
             barmode="group",
-            title="Calendar-Year Return Comparison (%)",
+            color_discrete_sequence=[GROWW_MINT, GROWW_AMBER],
+        )
+        apply_groww_plotly_theme(
+            cal_fig,
+            title="Year-by-Year Calendar Performance (%)",
+            xaxis_title="Calendar Year",
+            yaxis_title="Annual Return (%)",
             height=360,
         )
         st.plotly_chart(cal_fig, width="stretch")
 
     monthly_matrix = compute_monthly_return_matrix(primary.net_returns)
     if not monthly_matrix.empty:
+        render_section_header(
+            "Monthly Return Consistency Calendar",
+            "Green cells show profitable months, red cells show drawdowns, and the right column shows full-year YTD returns.",
+        )
         heat_fig = px.imshow(
             monthly_matrix.to_numpy() * 100.0,
             x=list(monthly_matrix.columns),
             y=[str(yr) for yr in monthly_matrix.index],
-            color_continuous_scale="RdYlGn",
+            color_continuous_scale=[[0.0, "#B91C1C"], [0.45, "#2A3038"], [1.0, "#00D09C"]],
             color_continuous_midpoint=0.0,
             text_auto=".1f",
-            title=f"{STRATEGY_LABELS.get(primary_strategy, primary_strategy)} — Monthly & YTD Returns Heatmap (%)",
+        )
+        apply_groww_plotly_theme(
+            heat_fig,
+            title=f"{strat_name} — Monthly & YTD Return Heatmap (%)",
+            xaxis_title="Month",
+            yaxis_title="Year",
             height=340,
         )
-        heat_fig.update_layout(xaxis_title="Month", yaxis_title="Year")
+        heat_fig.update_layout(hovermode="closest")
         st.plotly_chart(heat_fig, width="stretch")
 
     if float(primary.equity_exposure_series.min()) < 0.999:
@@ -340,20 +497,25 @@ def _render_backtest_tab(
                 x=primary.equity_exposure_series.index,
                 y=primary.equity_exposure_series.values * 100.0,
                 fill="tozeroy",
+                fillcolor="rgba(0, 208, 156, 0.16)",
                 name="Equity Exposure (%)",
-                line={"color": "#22C55E"},
+                line={"color": GROWW_MINT, "width": 2.0},
             )
         )
-        exp_fig.update_layout(
+        apply_groww_plotly_theme(
+            exp_fig,
             title="Causal Volatility-Targeting Dynamic Equity Exposure (%)",
             xaxis_title="Date",
             yaxis_title="Equity Allocation (%)",
-            yaxis_range=[0, 105],
             height=290,
         )
+        exp_fig.update_yaxes(range=[0, 105])
         st.plotly_chart(exp_fig, width="stretch")
 
-    st.subheader("Strategy Performance & Risk Comparison")
+    render_section_header(
+        "Complete Strategy Scorecard",
+        "Side-by-side comparison of return, volatility, risk-adjusted ratios, drawdown depth, and portfolio turnover.",
+    )
     summary_df = _build_strategy_summary_table(results, primary.benchmark_summary)
     st.dataframe(
         summary_df.style.format(
@@ -390,19 +552,15 @@ def _render_backtest_tab(
     if primary.benchmark_returns is not None:
         export_returns["nifty50_return"] = primary.benchmark_returns
     dl1.download_button(
-        label="Download Backtest Daily Series (CSV)",
+        label="Export Backtest Daily Series (CSV)",
         data=export_returns.to_csv().encode("utf-8"),
         file_name=f"nse_{primary_strategy}_backtest.csv",
         mime="text/csv",
         width="stretch",
     )
-    tearsheet_md = _build_markdown_tearsheet(
-        STRATEGY_LABELS.get(primary_strategy, primary_strategy),
-        primary,
-        summary_df,
-    )
+    tearsheet_md = _build_markdown_tearsheet(strat_name, primary, summary_df)
     dl2.download_button(
-        label="Download Executive Tear Sheet (Markdown)",
+        label="Export Executive Tear Sheet (Markdown)",
         data=tearsheet_md.encode("utf-8"),
         file_name=f"nse_{primary_strategy}_tearsheet.md",
         mime="text/markdown",
@@ -410,14 +568,16 @@ def _render_backtest_tab(
     )
 
     if primary.latest_factor_snapshot is not None:
-        st.subheader(
-            f"Latest Factor Z-Scores & Active Holdings (As of {primary.latest_factor_snapshot.as_of_date.date()})"
+        render_section_header(
+            f"Current Active Portfolio & Factor Z-Scores (As of {primary.latest_factor_snapshot.as_of_date.date()})",
+            "Positive z-scores (+1.0 to +3.0) mean a stock ranks strongly above the NSE universe average on that factor.",
         )
         latest_w = primary.weights_history.iloc[-1]
         snap_df = primary.latest_factor_snapshot.z_scores.copy()
         snap_df["composite_score"] = primary.latest_factor_snapshot.composite_score
         snap_df["active_weight"] = latest_w.reindex(snap_df.index).fillna(0.0)
         snap_df["sector"] = [SECTOR_MAP.get(t, "Other") for t in snap_df.index]
+        snap_df.index = [t.replace(".NS", "") for t in snap_df.index]
         snap_df = snap_df.sort_values("active_weight", ascending=False)
         st.dataframe(
             snap_df.style.format(
@@ -434,6 +594,17 @@ def _render_backtest_tab(
             width="stretch",
         )
 
+    render_glossary_expander(
+        "Plain-English Guide — How to Read Factor Backtesting Metrics",
+        [
+            ("12-1M Momentum", "Measures 12-month price strength while skipping the most recent month to avoid short-term profit-taking reversals."),
+            ("Low Volatility", "Favors stocks with calmer daily swings, which historically protect capital better during market selloffs."),
+            ("Value (Earnings Yield)", "Computes EPS / Price using 90-day lagged annual financial statements to find cheaper earnings streams without look-ahead bias."),
+            ("Quality (ROE)", "Targets profitable businesses generating high Return on Equity from lagged income statements and balance sheets."),
+            ("Sharpe & Sortino Ratios", "Measures return above India's 6.5% risk-free rate per unit of risk. Above 0.7 is strong; above 1.0 is institutional-grade."),
+        ],
+    )
+
 
 def _render_optimizer_tab(
     stock_prices: pd.DataFrame,
@@ -446,10 +617,6 @@ def _render_optimizer_tab(
     returns = stock_prices.pct_change(fill_method=None).dropna(how="any")
     n_assets = returns.shape[1]
     effective_cap = max(max_weight, 1.0 / max(n_assets, 1) + 0.01)
-    if effective_cap > max_weight:
-        st.info(
-            f"Adjusted single-stock cap to {effective_cap:.1%} so {n_assets} assets can satisfy full investment."
-        )
 
     constraints = OptimizationConstraints(
         min_weight=0.0,
@@ -459,12 +626,20 @@ def _render_optimizer_tab(
     )
     ef = compute_efficient_frontier(returns=returns, constraints=constraints, n_points=35)
 
-    cov_label = (
-        f"Analytical Ledoit-Wolf Shrinkage (intensity = {ef.shrinkage_intensity:.3f})"
+    cov_desc = (
+        f"Analytical Ledoit-Wolf shrinkage (intensity {ef.shrinkage_intensity:.3f})"
         if use_ledoit_wolf
-        else "Unshrunk Sample Covariance"
+        else "unshrunk sample covariance"
     )
-    st.caption(f"Covariance Estimator: **{cov_label}** | Single-Stock Cap: **{constraints.max_weight:.0%}**")
+    render_insight_callout(
+        title="Portfolio Construction Insight — Why Diversification Beats Picking One Stock",
+        body=(
+            f"Using {cov_desc} with a {constraints.max_weight:.0%} maximum per-stock cap, the Maximum Sharpe portfolio achieves "
+            f"{ef.max_sharpe.expected_return:.2%} expected return at {ef.max_sharpe.volatility:.2%} volatility (Sharpe {ef.max_sharpe.sharpe_ratio:.2f}), "
+            f"while Minimum Variance trims risk to {ef.min_variance.volatility:.2%}. Below the frontier, check the Walk-Forward Backtest to see how each optimizer performs strictly out-of-sample."
+        ),
+        tone="indigo",
+    )
 
     ef_fig = go.Figure()
     if not ef.frontier_points.empty:
@@ -474,7 +649,7 @@ def _render_optimizer_tab(
                 y=ef.frontier_points["expected_return"] * 100.0,
                 mode="lines",
                 name="Efficient Frontier",
-                line={"color": "#38BDF8", "width": 3.0},
+                line={"color": GROWW_MINT, "width": 3.2},
             )
         )
     ef_fig.add_trace(
@@ -484,16 +659,16 @@ def _render_optimizer_tab(
             mode="markers+text",
             text=[t.replace(".NS", "") for t in ef.asset_metrics["ticker"]],
             textposition="top center",
-            textfont={"size": 9},
+            textfont={"size": 9, "color": GROWW_MUTED},
             name="Individual NSE Stocks",
-            marker={"size": 7, "color": "#94A3B8", "opacity": 0.75},
+            marker={"size": 7, "color": "#64748B", "opacity": 0.8},
         )
     )
     special_portfolios = [
-        (ef.max_sharpe, "#22C55E", "star", 15),
-        (ef.min_variance, "#F59E0B", "diamond", 13),
-        (ef.risk_parity, "#A855F7", "triangle-up", 13),
-        (ef.equal_weight, "#EC4899", "circle", 11),
+        (ef.max_sharpe, GROWW_MINT, "star", 16),
+        (ef.min_variance, GROWW_AMBER, "diamond", 13),
+        (ef.risk_parity, GROWW_PURPLE, "triangle-up", 13),
+        (ef.equal_weight, GROWW_INDIGO, "circle", 11),
     ]
     for port, color, symbol, size in special_portfolios:
         ef_fig.add_trace(
@@ -505,13 +680,14 @@ def _render_optimizer_tab(
                 marker={"size": size, "color": color, "symbol": symbol, "line": {"width": 1.5, "color": "#FFFFFF"}},
             )
         )
-    ef_fig.update_layout(
-        title="Markowitz Mean-Variance Efficient Frontier (Annualized)",
-        xaxis_title="Annualized Volatility (%)",
+    apply_groww_plotly_theme(
+        ef_fig,
+        title="Markowitz Efficient Frontier — Best Possible Return for Every Risk Level",
+        xaxis_title="Annualized Volatility / Risk (%)",
         yaxis_title="Expected Annualized Return (%)",
-        height=460,
-        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0.0},
+        height=470,
     )
+    ef_fig.update_layout(hovermode="closest")
     st.plotly_chart(ef_fig, width="stretch")
 
     portfolios = {
@@ -520,18 +696,39 @@ def _render_optimizer_tab(
         "Risk Parity": ef.risk_parity,
         "Equal Weight": ef.equal_weight,
     }
-    selected_name = st.selectbox("Inspect Optimized Portfolio Allocation", list(portfolios.keys()))
+    selected_name = st.selectbox("Select Portfolio Blueprint to Inspect Holdings & Risk Share", list(portfolios.keys()))
     chosen = portfolios[selected_name]
     div_metrics = compute_diversification_metrics(returns, chosen.weights)
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Expected Return", _format_pct(chosen.expected_return))
-    c2.metric("Portfolio Volatility", _format_pct(chosen.volatility))
-    c3.metric("Sharpe Ratio", _format_num(chosen.sharpe_ratio))
-    c4.metric(
-        "Diversification Ratio",
-        _format_num(div_metrics["diversification_ratio"]),
-        delta=f"Vol Saved: {_format_pct(div_metrics['volatility_reduction'])}",
+    render_kpi_grid(
+        [
+            KPICardData(
+                label="Expected Return",
+                value=_format_pct(chosen.expected_return),
+                delta_tone="pos",
+                subtitle="Annualized historical return estimate for this weight mix.",
+            ),
+            KPICardData(
+                label="Portfolio Volatility",
+                value=_format_pct(chosen.volatility),
+                delta=f"-{_format_pct(div_metrics['volatility_reduction'])} saved",
+                delta_tone="pos",
+                subtitle="Risk saved purely from combining uncorrelated NSE sectors.",
+            ),
+            KPICardData(
+                label="Sharpe Ratio",
+                value=_format_num(chosen.sharpe_ratio),
+                delta_tone="pos" if chosen.sharpe_ratio >= 0.7 else "neutral",
+                subtitle="Reward-to-risk score above the India risk-free rate.",
+            ),
+            KPICardData(
+                label="Diversification Ratio",
+                value=f"{div_metrics['diversification_ratio']:.2f}x",
+                delta=f"Cap {constraints.max_weight:.0%}",
+                delta_tone="neutral",
+                subtitle="Values above 1.0x confirm true cross-stock risk diversification.",
+            ),
+        ]
     )
 
     active_weights = chosen.weights[chosen.weights > 1e-4].sort_values(ascending=True)
@@ -542,29 +739,34 @@ def _render_optimizer_tab(
                 x=active_weights.values * 100.0,
                 y=[t.replace(".NS", "") for t in active_weights.index],
                 orientation="h",
-                marker_color="#3B82F6",
+                marker_color=GROWW_MINT,
             )
         )
-        w_fig.update_layout(
-            title=f"{selected_name} — Stock Weights (%)",
-            xaxis_title="Weight (%)",
+        apply_groww_plotly_theme(
+            w_fig,
+            title=f"{selected_name} — Stock Capital Allocation (%)",
+            xaxis_title="Portfolio Weight (%)",
             height=380,
         )
+        w_fig.update_layout(hovermode="closest")
         st.plotly_chart(w_fig, width="stretch")
 
     with s_col:
-        sector_series = pd.Series(
-            {t: SECTOR_MAP.get(t, "Other") for t in chosen.weights.index}
-        )
+        sector_series = pd.Series({t: SECTOR_MAP.get(t, "Other") for t in chosen.weights.index})
         sector_weights = chosen.weights.groupby(sector_series).sum()
         sector_weights = sector_weights[sector_weights > 1e-4].sort_values(ascending=False)
         s_fig = px.pie(
             names=sector_weights.index,
             values=sector_weights.values * 100.0,
-            hole=0.45,
-            title=f"{selected_name} — Sector Allocation (%)",
+            hole=0.52,
+            color_discrete_sequence=[GROWW_MINT, GROWW_INDIGO, GROWW_AMBER, GROWW_PURPLE, GROWW_SKY, GROWW_CORAL],
+        )
+        apply_groww_plotly_theme(
+            s_fig,
+            title=f"{selected_name} — Sector Exposure Mix (%)",
             height=380,
         )
+        s_fig.update_layout(hovermode="closest")
         st.plotly_chart(s_fig, width="stretch")
 
     rc_pct = (chosen.risk_contributions / max(chosen.risk_contributions.sum(), 1e-12)) * 100.0
@@ -585,22 +787,27 @@ def _render_optimizer_tab(
         y="Share (%)",
         color="Metric",
         barmode="group",
-        title=f"{selected_name} — Capital Weight vs. Marginal Risk Contribution",
+        color_discrete_sequence=[GROWW_INDIGO, GROWW_MINT],
+    )
+    apply_groww_plotly_theme(
+        rc_fig,
+        title=f"{selected_name} — Capital Weight vs. True Risk Contribution (%)",
+        xaxis_title="Stock",
+        yaxis_title="Share of Total (%)",
         height=350,
     )
     st.plotly_chart(rc_fig, width="stretch")
 
     st.download_button(
-        label=f"Download {selected_name} Weights & Risk Contributions (CSV)",
+        label=f"Export {selected_name} Weights & Risk Contributions (CSV)",
         data=compare_rc.to_csv(index=False).encode("utf-8"),
         file_name=f"nse_{selected_name.lower().replace(' ', '_')}_weights.csv",
         mime="text/csv",
     )
 
-    st.divider()
-    st.subheader("Walk-Forward Out-of-Sample Optimizer Backtest")
-    st.caption(
-        "Re-estimates Ledoit-Wolf covariance and optimal weights strictly on trailing 252-day returns at each rebalance date (zero hindsight)."
+    render_section_header(
+        "Out-of-Sample Walk-Forward Optimizer Backtest",
+        "Eliminates hindsight bias by re-fitting Ledoit-Wolf covariance, HRP, Risk Parity, Min Variance, and Max Sharpe strictly on trailing 252-day data at every rebalance.",
     )
     wf_results = compare_strategies(
         prices=stock_prices,
@@ -622,7 +829,7 @@ def _render_optimizer_tab(
                 y=res.net_equity_curve * 100.0,
                 mode="lines",
                 name=STRATEGY_LABELS.get(key, key),
-                line={"width": 2.3},
+                line={"width": 2.4},
             )
         )
     bench_eq = wf_results["equal_weight"].benchmark_equity_curve
@@ -633,15 +840,16 @@ def _render_optimizer_tab(
                 y=bench_eq * 100.0,
                 mode="lines",
                 name="Nifty 50 (^NSEI)",
-                line={"width": 2.3, "color": "#F59E0B", "dash": "dash"},
+                line={"width": 2.3, "color": GROWW_AMBER, "dash": "dash"},
             )
         )
-    wf_fig.update_layout(
-        title="Out-of-Sample Walk-Forward Wealth Index (Net of Indian Tx Costs)",
+    apply_groww_plotly_theme(
+        wf_fig,
+        title="Walk-Forward Out-of-Sample Wealth Growth (₹100 Base, Net of Costs)",
         xaxis_title="Date",
-        yaxis_title="Indexed Value (Base = 100)",
-        hovermode="x unified",
-        height=380,
+        yaxis_title="Portfolio Value (₹)",
+        height=390,
+        show_range_selector=True,
     )
     st.plotly_chart(wf_fig, width="stretch")
 
@@ -667,6 +875,15 @@ def _render_optimizer_tab(
         hide_index=True,
     )
 
+    render_glossary_expander(
+        "Plain-English Guide — Markowitz, Ledoit-Wolf & Risk Parity",
+        [
+            ("Efficient Frontier", "The top curve of portfolios offering the highest return for every possible level of risk — any stock below the curve is less efficient."),
+            ("Ledoit-Wolf Shrinkage", "Mathematically pulls noisy sample correlations toward a stable target so the optimizer doesn't overfit historical quirks."),
+            ("Risk Parity", "Instead of putting equal money in each stock, it sizes holdings so every stock contributes an equal slice of total portfolio volatility."),
+            ("Walk-Forward Testing", "Proves whether an optimizer actually works live by recalculating weights using only past data at every rebalance date."),
+        ],
+    )
     return {name: obj.weights for name, obj in portfolios.items()}
 
 
@@ -686,9 +903,13 @@ def _render_black_litterman_tab(
     bench_ret = benchmark_prices.pct_change(fill_method=None).dropna() if not benchmark_prices.empty else pd.Series(dtype=float)
     default_delta = round(estimate_risk_aversion(bench_ret, risk_free_rate=risk_free_rate), 2)
 
-    st.subheader("Black-Litterman Bayesian Portfolio Allocation")
-    st.caption(
-        "Blends reverse-engineered market equilibrium returns (Π = δΣw) with quantitative factor-implied or discretionary investor views via Bayesian updating."
+    render_insight_callout(
+        title="Why Portfolio Managers Love Black-Litterman",
+        body=(
+            "Standard Markowitz often makes extreme all-or-nothing bets on whichever stock happened to rally last year. "
+            "Black-Litterman starts from calm market-equilibrium returns (Π = δΣw) and smoothly tilts your portfolio ONLY where you express high-confidence views — either from our quantitative factor model or your own fundamental research."
+        ),
+        tone="indigo",
     )
 
     p_col1, p_col2, p_col3 = st.columns(3)
@@ -698,46 +919,54 @@ def _render_black_litterman_tab(
         max_value=6.0,
         value=float(default_delta),
         step=0.1,
+        help="Higher δ means investors demand more return per unit of market risk.",
     )
-    tau = p_col2.slider("Prior Uncertainty Scalar (τ)", min_value=0.01, max_value=0.20, value=0.05, step=0.01)
-    include_factor_views = p_col3.checkbox("Auto-Include Factor-Implied Relative Views", value=True)
+    tau = p_col2.slider(
+        "Prior Uncertainty Scalar (τ)",
+        min_value=0.01,
+        max_value=0.20,
+        value=0.05,
+        step=0.01,
+        help="Controls how strongly your views move the equilibrium prior (typically 0.025–0.05).",
+    )
+    include_factor_views = p_col3.checkbox("Auto-Include Quant Factor Relative Views", value=True)
 
     views: list[InvestorView] = []
     if include_factor_views and latest_snapshot is not None:
         views.extend(generate_factor_views_from_snapshot(latest_snapshot, n_pairs=3))
 
-    st.markdown("**Add Custom Discretionary Views (Optional)**")
-    v_left, v_right = st.columns(2)
-    with v_left:
-        enable_abs = st.checkbox("Enable Custom Absolute View", value=True)
-        abs_asset = st.selectbox("Absolute View Stock", options=tickers, index=0, key="bl_abs_asset")
-        abs_ret = st.slider("Expected Annual Return (%)", min_value=0, max_value=40, value=20, key="bl_abs_ret") / 100.0
-        abs_conf = st.slider("Absolute View Confidence (%)", min_value=10, max_value=95, value=65, key="bl_abs_conf") / 100.0
-        if enable_abs:
-            views.append(
-                InvestorView(
-                    long_asset=abs_asset,
-                    expected_return=abs_ret,
-                    confidence=abs_conf,
-                    label=f"Absolute: {abs_asset.replace('.NS', '')} = {abs_ret:.0%}",
+    with st.expander("Customize Your Own Discretionary Stock Views (Optional)", expanded=True):
+        v_left, v_right = st.columns(2)
+        with v_left:
+            enable_abs = st.checkbox("Absolute Return View (Single Stock)", value=True)
+            abs_asset = st.selectbox("Select Stock", options=tickers, index=0, key="bl_abs_asset")
+            abs_ret = st.slider("Expected Annual Return (%)", min_value=0, max_value=40, value=20, key="bl_abs_ret") / 100.0
+            abs_conf = st.slider("Confidence Level (%)", min_value=10, max_value=95, value=65, key="bl_abs_conf") / 100.0
+            if enable_abs:
+                views.append(
+                    InvestorView(
+                        long_asset=abs_asset,
+                        expected_return=abs_ret,
+                        confidence=abs_conf,
+                        label=f"Absolute: {abs_asset.replace('.NS', '')} expected to return {abs_ret:.0%}",
+                    )
                 )
-            )
-    with v_right:
-        enable_rel = st.checkbox("Enable Custom Relative View (Long vs. Short)", value=True)
-        rel_long = st.selectbox("Outperformer (Long)", options=tickers, index=min(1, n_assets - 1), key="bl_rel_long")
-        rel_short = st.selectbox("Underperformer (Short)", options=tickers, index=min(2, n_assets - 1), key="bl_rel_short")
-        rel_spread = st.slider("Expected Outperformance Spread (%)", min_value=1, max_value=20, value=4, key="bl_rel_spread") / 100.0
-        rel_conf = st.slider("Relative View Confidence (%)", min_value=10, max_value=95, value=70, key="bl_rel_conf") / 100.0
-        if enable_rel and rel_long != rel_short:
-            views.append(
-                InvestorView(
-                    long_asset=rel_long,
-                    short_asset=rel_short,
-                    expected_return=rel_spread,
-                    confidence=rel_conf,
-                    label=f"Relative: {rel_long.replace('.NS', '')} > {rel_short.replace('.NS', '')} by +{rel_spread:.0%}",
+        with v_right:
+            enable_rel = st.checkbox("Relative Pair View (Stock A beats Stock B)", value=True)
+            rel_long = st.selectbox("Outperformer (Long)", options=tickers, index=min(1, n_assets - 1), key="bl_rel_long")
+            rel_short = st.selectbox("Underperformer (Short)", options=tickers, index=min(2, n_assets - 1), key="bl_rel_short")
+            rel_spread = st.slider("Expected Outperformance Spread (%)", min_value=1, max_value=20, value=4, key="bl_rel_spread") / 100.0
+            rel_conf = st.slider("Relative Confidence (%)", min_value=10, max_value=95, value=70, key="bl_rel_conf") / 100.0
+            if enable_rel and rel_long != rel_short:
+                views.append(
+                    InvestorView(
+                        long_asset=rel_long,
+                        short_asset=rel_short,
+                        expected_return=rel_spread,
+                        confidence=rel_conf,
+                        label=f"Relative: {rel_long.replace('.NS', '')} outperforms {rel_short.replace('.NS', '')} by +{rel_spread:.0%}",
+                    )
                 )
-            )
 
     bl_cfg = BlackLittermanConfig(
         risk_aversion=float(risk_aversion),
@@ -750,26 +979,49 @@ def _render_black_litterman_tab(
     bl_res = compute_black_litterman(returns=returns, views=views, config=bl_cfg)
     port = bl_res.optimized_portfolio
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Posterior Expected Return", _format_pct(port.expected_return))
-    m2.metric("Posterior Volatility", _format_pct(port.volatility))
-    m3.metric("Posterior Sharpe Ratio", _format_num(port.sharpe_ratio))
-    m4.metric("Active Views Applied", len(bl_res.views_applied), delta=f"Max Tilt: {_format_pct(float(bl_res.active_tilts.abs().max()))}")
+    render_kpi_grid(
+        [
+            KPICardData(
+                label="Posterior Expected Return",
+                value=_format_pct(port.expected_return),
+                delta_tone="pos",
+                subtitle="Bayesian blended return combining market prior + your active views.",
+            ),
+            KPICardData(
+                label="Posterior Volatility",
+                value=_format_pct(port.volatility),
+                subtitle="Expected annualized portfolio risk including estimation uncertainty.",
+            ),
+            KPICardData(
+                label="Posterior Sharpe Ratio",
+                value=_format_num(port.sharpe_ratio),
+                delta_tone="pos" if port.sharpe_ratio >= 0.7 else "neutral",
+                subtitle="Risk-adjusted return of the final Black-Litterman portfolio.",
+            ),
+            KPICardData(
+                label="Active Views & Max Tilt",
+                value=str(len(bl_res.views_applied)),
+                delta=f"Max Tilt {_format_pct(float(bl_res.active_tilts.abs().max()))}",
+                delta_tone="neutral",
+                subtitle="Largest overweight/underweight move away from the neutral baseline.",
+            ),
+        ]
+    )
 
     if bl_res.views_applied:
         views_df = pd.DataFrame(
             [
                 {
-                    "View": v.label or f"{v.long_asset} vs {v.short_asset or 'Absolute'}",
-                    "Type": "Relative" if v.is_relative else "Absolute",
-                    "Expected Return / Spread": v.expected_return,
+                    "Active View": v.label or f"{v.long_asset} vs {v.short_asset or 'Absolute'}",
+                    "View Type": "Relative Pair" if v.is_relative else "Absolute",
+                    "Target Return / Spread": v.expected_return,
                     "Confidence": v.confidence,
                 }
                 for v in bl_res.views_applied
             ]
         )
         st.dataframe(
-            views_df.style.format({"Expected Return / Spread": "{:+.2%}", "Confidence": "{:.0%}"}),
+            views_df.style.format({"Target Return / Spread": "{:+.2%}", "Confidence": "{:.0%}"}),
             width="stretch",
             hide_index=True,
         )
@@ -787,14 +1039,20 @@ def _render_black_litterman_tab(
             y="Annualized Return (%)",
             color="Estimate",
             barmode="group",
-            title="Equilibrium Prior vs. Black-Litterman Posterior Returns (%)",
-            height=400,
+            color_discrete_sequence=[GROWW_INDIGO, GROWW_MINT],
+        )
+        apply_groww_plotly_theme(
+            ret_fig,
+            title="Market Equilibrium Prior vs. Bayesian Posterior Return (%)",
+            xaxis_title="Stock",
+            yaxis_title="Expected Return (%)",
+            height=410,
         )
         st.plotly_chart(ret_fig, width="stretch")
 
     with c_right:
         tilts = bl_res.active_tilts.sort_values(ascending=True)
-        tilt_colors = ["#22C55E" if val >= 0.0 else "#EF4444" for val in tilts.values]
+        tilt_colors = [GROWW_MINT if val >= 0.0 else GROWW_CORAL for val in tilts.values]
         tilt_fig = go.Figure(
             go.Bar(
                 x=tilts.values * 100.0,
@@ -803,16 +1061,23 @@ def _render_black_litterman_tab(
                 marker_color=tilt_colors,
             )
         )
-        tilt_fig.add_vline(x=0.0, line_color="#94A3B8", line_width=1)
-        tilt_fig.update_layout(
-            title="Active Portfolio Tilts vs. Equilibrium Prior (Percentage Points)",
-            xaxis_title="Weight Tilt (pp)",
-            height=400,
+        tilt_fig.add_vline(x=0.0, line_color="#64748B", line_width=1)
+        apply_groww_plotly_theme(
+            tilt_fig,
+            title="Active Portfolio Tilts vs. Baseline (Green = Overweight, Coral = Underweight)",
+            xaxis_title="Weight Tilt (Percentage Points)",
+            height=410,
         )
+        tilt_fig.update_layout(hovermode="closest")
         st.plotly_chart(tilt_fig, width="stretch")
 
-    st.subheader("Black-Litterman Posterior Returns & Allocation Breakdown")
-    display_comp = bl_res.return_comparison.sort_values("BL Weight", ascending=False)
+    render_section_header(
+        "Black-Litterman Posterior Allocation Table",
+        "Shows exactly how each stock's expected return and weight shifted after incorporating your views.",
+    )
+    display_comp = bl_res.return_comparison.copy()
+    display_comp["Ticker"] = [t.replace(".NS", "") for t in display_comp["Ticker"]]
+    display_comp = display_comp.sort_values("BL Weight", ascending=False)
     st.dataframe(
         display_comp.style.format(
             {
@@ -829,7 +1094,7 @@ def _render_black_litterman_tab(
         hide_index=True,
     )
     st.download_button(
-        label="Download Black-Litterman Posterior Table (CSV)",
+        label="Export Black-Litterman Allocation (CSV)",
         data=display_comp.to_csv(index=False).encode("utf-8"),
         file_name="nse_black_litterman_allocation.csv",
         mime="text/csv",
@@ -846,14 +1111,9 @@ def _render_hrp_rmt_tab(
     returns = stock_prices.pct_change(fill_method=None).dropna(how="any")
     effective_cap = max(max_weight, 1.0 / max(returns.shape[1], 1) + 0.01)
 
-    st.subheader("Hierarchical Risk Parity (HRP) & Marchenko-Pastur Random Matrix Denoising")
-    st.caption(
-        "Applies Random Matrix Theory (Marchenko-Pastur eigenvalue bound λ+) to separate genuine market/sector factors from estimation noise, then allocates capital via López de Prado's tree clustering & recursive bisection (zero matrix inversion)."
-    )
-
     c1, c2 = st.columns(2)
-    linkage_method = c1.selectbox("Hierarchical Linkage Method", options=["ward", "average", "single", "complete"], index=0)
-    use_rmt = c2.checkbox("Apply Marchenko-Pastur Correlation Denoising", value=True)
+    linkage_method = c1.selectbox("Hierarchical Clustering Linkage", options=["ward", "average", "single", "complete"], index=0)
+    use_rmt = c2.checkbox("Apply Marchenko-Pastur Random Matrix Denoising", value=True)
 
     hrp_res = compute_hrp_allocation(
         returns=returns,
@@ -865,17 +1125,57 @@ def _render_hrp_rmt_tab(
     )
     port = hrp_res.portfolio
 
-    k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("HRP Expected Return", _format_pct(port.expected_return))
-    k2.metric("HRP Volatility", _format_pct(port.volatility))
-    k3.metric("HRP Sharpe Ratio", _format_num(port.sharpe_ratio))
     if hrp_res.rmt_result is not None:
         rmt = hrp_res.rmt_result
-        k4.metric("Signal Eigenvalues (> λ+)", f"{rmt.n_signal_factors} / {returns.shape[1]}", delta=f"λ+ = {rmt.lambda_plus:.2f}")
-        k5.metric("Signal Variance Share", _format_pct(rmt.variance_explained_by_signal), delta=f"T/N = {rmt.aspect_ratio_q:.1f}")
-    else:
-        k4.metric("RMT Denoising", "Disabled")
-        k5.metric("Ordered Assets", len(hrp_res.ordered_tickers))
+        render_insight_callout(
+            title=f"Random Matrix Discovery — {rmt.n_signal_factors} True Market/Sector Drivers Found",
+            body=(
+                f"Out of {returns.shape[1]} correlation eigenvalues, only {rmt.n_signal_factors} sit above the Marchenko-Pastur noise ceiling (λ+ = {rmt.lambda_plus:.2f}), "
+                f"explaining {rmt.variance_explained_by_signal:.1%} of total NSE co-movement. The remaining {returns.shape[1] - rmt.n_signal_factors} noisy eigenvalues are cleaned before Hierarchical Risk Parity allocates capital without any fragile matrix inversion."
+            ),
+            tone="mint",
+        )
+
+    kpi_cards = [
+        KPICardData(
+            label="HRP Expected Return",
+            value=_format_pct(port.expected_return),
+            delta_tone="pos",
+            subtitle="Annualized return of the tree-clustered HRP allocation.",
+        ),
+        KPICardData(
+            label="HRP Volatility",
+            value=_format_pct(port.volatility),
+            subtitle="Stable out-of-sample risk without covariance matrix inversion.",
+        ),
+        KPICardData(
+            label="HRP Sharpe Ratio",
+            value=_format_num(port.sharpe_ratio),
+            delta_tone="pos" if port.sharpe_ratio >= 0.6 else "neutral",
+            subtitle="Risk-adjusted performance of HRP weights.",
+        ),
+    ]
+    if hrp_res.rmt_result is not None:
+        rmt = hrp_res.rmt_result
+        kpi_cards.extend(
+            [
+                KPICardData(
+                    label="True Signal Factors",
+                    value=f"{rmt.n_signal_factors} / {returns.shape[1]}",
+                    delta=f"λ+ = {rmt.lambda_plus:.2f}",
+                    delta_tone="pos",
+                    subtitle="Eigenvalues exceeding random-matrix noise threshold.",
+                ),
+                KPICardData(
+                    label="Signal Variance Share",
+                    value=_format_pct(rmt.variance_explained_by_signal),
+                    delta=f"T/N = {rmt.aspect_ratio_q:.1f}",
+                    delta_tone="neutral",
+                    subtitle="Share of market correlation driven by real structural factors.",
+                ),
+            ]
+        )
+    render_kpi_grid(kpi_cards)
 
     left_col, right_col = st.columns(2)
     with left_col:
@@ -888,8 +1188,8 @@ def _render_hrp_rmt_tab(
                     x=eig_idx,
                     y=rmt.raw_eigenvalues,
                     name="Empirical Eigenvalues",
-                    marker_color="#3B82F6",
-                    opacity=0.75,
+                    marker_color=GROWW_INDIGO,
+                    opacity=0.82,
                 )
             )
             eig_fig.add_trace(
@@ -897,21 +1197,22 @@ def _render_hrp_rmt_tab(
                     x=eig_idx,
                     y=rmt.denoised_eigenvalues,
                     mode="lines+markers",
-                    name="Denoised Eigenvalues (MP Shrunk)",
-                    line={"color": "#22C55E", "width": 2.5},
+                    name="Denoised (MP Shrunk)",
+                    line={"color": GROWW_MINT, "width": 2.5},
                 )
             )
             eig_fig.add_hline(
                 y=rmt.lambda_plus,
                 line_dash="dash",
-                line_color="#EF4444",
-                annotation_text=f"Marchenko-Pastur Cutoff λ+ = {rmt.lambda_plus:.2f}",
+                line_color=GROWW_CORAL,
+                annotation_text=f"Noise Cutoff λ+ = {rmt.lambda_plus:.2f}",
             )
-            eig_fig.update_layout(
-                title="Correlation Eigenspectrum vs. Marchenko-Pastur Noise Bound",
+            apply_groww_plotly_theme(
+                eig_fig,
+                title="Correlation Eigenspectrum vs. Marchenko-Pastur Cutoff",
                 xaxis_title="Principal Component Rank",
                 yaxis_title="Eigenvalue",
-                height=390,
+                height=360,
             )
             st.plotly_chart(eig_fig, width="stretch")
 
@@ -923,9 +1224,9 @@ def _render_hrp_rmt_tab(
                     x=rmt.raw_eigenvalues[rmt.raw_eigenvalues <= rmt.lambda_plus * 1.4],
                     histnorm="probability density",
                     nbinsx=16,
-                    name="Empirical Bulk Eigenvalues",
-                    marker_color="#6366F1",
-                    opacity=0.6,
+                    name="Empirical Bulk",
+                    marker_color=GROWW_PURPLE,
+                    opacity=0.65,
                 )
             )
             mp_fig.add_trace(
@@ -934,14 +1235,15 @@ def _render_hrp_rmt_tab(
                     y=mp_pdf,
                     mode="lines",
                     name="Theoretical Marchenko-Pastur PDF",
-                    line={"color": "#F59E0B", "width": 2.8},
+                    line={"color": GROWW_AMBER, "width": 2.8},
                 )
             )
-            mp_fig.update_layout(
-                title="Noise Bulk Eigenvalue Density vs. Theoretical Marchenko-Pastur Law",
+            apply_groww_plotly_theme(
+                mp_fig,
+                title="Noise Eigenvalue Bulk vs. Theoretical Marchenko-Pastur Density",
                 xaxis_title="Eigenvalue (λ)",
-                yaxis_title="Probability Density",
-                height=340,
+                yaxis_title="Density",
+                height=310,
             )
             st.plotly_chart(mp_fig, width="stretch")
 
@@ -952,12 +1254,16 @@ def _render_hrp_rmt_tab(
             qd.to_numpy(),
             x=short_ord,
             y=short_ord,
-            color_continuous_scale="RdBu_r",
+            color_continuous_scale=[[0.0, "#EB5B3C"], [0.5, "#1B1F24"], [1.0, "#00D09C"]],
             zmin=-1.0,
             zmax=1.0,
-            title=f"Quasi-Diagonalized NSE Correlation Matrix ({linkage_method.title()} Clustering)",
-            height=540,
         )
+        apply_groww_plotly_theme(
+            qd_fig,
+            title=f"Quasi-Diagonalized NSE Sector Clusters ({linkage_method.title()} Linkage)",
+            height=685,
+        )
+        qd_fig.update_layout(hovermode="closest")
         st.plotly_chart(qd_fig, width="stretch")
 
     comp_df = pd.DataFrame(
@@ -975,278 +1281,33 @@ def _render_hrp_rmt_tab(
         y="Weight (%)",
         color="Allocator",
         barmode="group",
-        title="Portfolio Allocation Comparison — HRP vs. Risk Parity vs. Markowitz Max Sharpe",
+        color_discrete_sequence=[GROWW_MINT, GROWW_PURPLE, GROWW_INDIGO],
+    )
+    apply_groww_plotly_theme(
+        comp_fig,
+        title="Allocator Comparison — HRP vs. Risk Parity vs. Markowitz Max Sharpe",
+        xaxis_title="Stock",
+        yaxis_title="Portfolio Weight (%)",
         height=380,
     )
     st.plotly_chart(comp_fig, width="stretch")
+
     st.download_button(
-        label="Download HRP Allocation Comparison (CSV)",
+        label="Export HRP Allocation Comparison (CSV)",
         data=comp_df.to_csv(index=False).encode("utf-8"),
         file_name="nse_hrp_allocation.csv",
         mime="text/csv",
     )
-    return port.weights
 
-
-def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
-    st.subheader("Stochastic Stock Dynamics & 7-Year Historical Trend Lab")
-    st.caption(
-        "Combines GARCH(1,1) MLE conditional volatility, Rescaled Range Hurst Exponents (fractal memory), Ornstein-Uhlenbeck mean-reversion half-lives, 2-State Kalman Filter local linear trends, and Expectation-Maximization (EM) volatility regime switching."
-    )
-
-    with st.spinner("Fitting GARCH(1,1), Hurst, Kalman Filter, OU, and EM volatility regimes across universe..."):
-        summary_df, profiles = cached_universe_stochastics(stock_prices)
-
-    if summary_df.empty:
-        st.warning("Insufficient historical price data for stochastic stock modeling.")
-        return
-
-    st.dataframe(
-        summary_df.style.format(
-            {
-                "Latest Price": "₹{:,.2f}",
-                "1Y Return": "{:+.2%}",
-                "3Y CAGR": "{:+.2%}",
-                "Full CAGR": "{:+.2%}",
-                "Kalman Drift": "{:+.2%}",
-                "Hurst (H)": "{:.3f}",
-                "GARCH Vol": "{:.2%}",
-                "Long-Run Vol": "{:.2%}",
-                "GARCH Persistence": "{:.3f}",
-                "OU Half-Life (D)": "{:.1f}",
-                "Trend Z-Score": "{:+.2f}",
-                "Excess Kurtosis": "{:.2f}",
-                "Stress Prob": "{:.1%}",
-            },
-            na_rep="N/A",
-        ),
-        width="stretch",
-        hide_index=True,
-    )
-    st.download_button(
-        label="Download Universe Stochastic & Trend Screener (CSV)",
-        data=summary_df.to_csv(index=False).encode("utf-8"),
-        file_name="nse_stochastic_screener.csv",
-        mime="text/csv",
-    )
-
-    st.divider()
-    available_tickers = list(profiles.keys())
-    selected_ticker = st.selectbox(
-        "Deep-Dive Single-Stock Historical & Stochastic Inspector",
-        options=available_tickers,
-        index=0,
-    )
-    prof = profiles[selected_ticker]
-    price_series = stock_prices[selected_ticker].dropna().sort_index()
-    sma50_series = price_series.rolling(50).mean()
-    sma200_series = price_series.rolling(200).mean()
-
-    m1, m2, m3, m4, m5, m6 = st.columns(6)
-    m1.metric("Latest Close", f"₹{prof.latest_price:,.2f}", delta=f"1Y: {_format_pct(prof.return_1y)}")
-    m2.metric("Full-Period CAGR", _format_pct(prof.cagr_full), delta=prof.trend_signal)
-    m3.metric("Hurst Exponent (H)", _format_num(prof.hurst.hurst_exponent, 3), delta=prof.hurst.regime_label)
-    m4.metric(
-        "GARCH(1,1) Current Vol",
-        _format_pct(prof.garch.current_volatility),
-        delta=f"Long-Run: {_format_pct(prof.garch.long_run_volatility)}",
-    )
-    m5.metric(
-        "Kalman Trend Drift",
-        _format_pct(prof.kalman.current_annualized_drift),
-        delta=f"OU Z-Score: {prof.ou.current_zscore:+.2f}",
-    )
-    m6.metric(
-        "EM Stress Probability",
-        _format_pct(float(prof.regimes.stress_probability.iloc[-1])),
-        delta=f"Stress Days: {_format_pct(prof.regimes.stress_fraction)}",
-    )
-
-    price_fig = go.Figure()
-    price_fig.add_trace(
-        go.Scatter(
-            x=price_series.index,
-            y=price_series.values,
-            mode="lines",
-            name=f"{selected_ticker.replace('.NS', '')} Close (₹)",
-            line={"color": "#E2E8F0", "width": 1.8},
-        )
-    )
-    price_fig.add_trace(
-        go.Scatter(
-            x=prof.kalman.filtered_price.index,
-            y=prof.kalman.filtered_price.values,
-            mode="lines",
-            name="Kalman Filter Denoised Trend",
-            line={"color": "#38BDF8", "width": 2.4},
-        )
-    )
-    price_fig.add_trace(
-        go.Scatter(
-            x=sma50_series.index,
-            y=sma50_series.values,
-            mode="lines",
-            name="50-Day SMA",
-            line={"color": "#22C55E", "width": 1.4, "dash": "dot"},
-        )
-    )
-    price_fig.add_trace(
-        go.Scatter(
-            x=sma200_series.index,
-            y=sma200_series.values,
-            mode="lines",
-            name="200-Day SMA",
-            line={"color": "#F59E0B", "width": 1.6, "dash": "dash"},
-        )
-    )
-    stress_mask = prof.regimes.stress_probability >= 0.65
-    in_stress = False
-    band_start = None
-    for dt, is_high in stress_mask.items():
-        if bool(is_high) and not in_stress:
-            in_stress = True
-            band_start = dt
-        elif not bool(is_high) and in_stress:
-            in_stress = False
-            price_fig.add_vrect(x0=band_start, x1=dt, fillcolor="#EF4444", opacity=0.14, line_width=0)
-    if in_stress and band_start is not None:
-        price_fig.add_vrect(x0=band_start, x1=stress_mask.index[-1], fillcolor="#EF4444", opacity=0.14, line_width=0)
-
-    price_fig.update_layout(
-        title=f"{selected_ticker} — Historical Price, Kalman Trend, Moving Averages & EM High-Volatility Regimes (Shaded)",
-        xaxis_title="Date",
-        yaxis_title="Adjusted Price (INR)",
-        hovermode="x unified",
-        height=440,
-        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0.0},
-    )
-    st.plotly_chart(price_fig, width="stretch")
-
-    g_col, f_col = st.columns(2)
-    with g_col:
-        garch_fig = go.Figure()
-        garch_fig.add_trace(
-            go.Scatter(
-                x=prof.garch.conditional_volatility.index,
-                y=prof.garch.conditional_volatility.values * 100.0,
-                mode="lines",
-                name="GARCH(1,1) Conditional Vol (%)",
-                line={"color": "#A855F7", "width": 2.0},
-            )
-        )
-        garch_fig.add_hline(
-            y=prof.garch.long_run_volatility * 100.0,
-            line_dash="dash",
-            line_color="#F59E0B",
-            annotation_text=f"Long-Run Vol: {prof.garch.long_run_volatility:.1%}",
-        )
-        garch_fig.update_layout(
-            title=f"GARCH(1,1) Conditional Volatility (α={prof.garch.alpha:.3f}, β={prof.garch.beta:.3f}, Persistence={prof.garch.persistence:.3f})",
-            xaxis_title="Date",
-            yaxis_title="Annualized Volatility (%)",
-            height=350,
-        )
-        st.plotly_chart(garch_fig, width="stretch")
-
-    with f_col:
-        fcast_fig = go.Figure()
-        fcast_fig.add_trace(
-            go.Scatter(
-                x=list(prof.garch.forecast_volatility.index),
-                y=prof.garch.forecast_volatility.values * 100.0,
-                mode="lines+markers",
-                name="21-Day GARCH Forecast (%)",
-                line={"color": "#EC4899", "width": 2.4},
-            )
-        )
-        fcast_fig.add_hline(
-            y=prof.garch.long_run_volatility * 100.0,
-            line_dash="dash",
-            line_color="#F59E0B",
-            annotation_text="Unconditional Mean-Reversion Level",
-        )
-        fcast_fig.update_layout(
-            title="Multi-Step GARCH(1,1) Volatility Forecast Term Structure (21 Trading Days)",
-            xaxis_title="Forecast Horizon (Trading Days Ahead)",
-            yaxis_title="Forecast Annualized Volatility (%)",
-            height=350,
-        )
-        st.plotly_chart(fcast_fig, width="stretch")
-
-    d_col, r_col = st.columns(2)
-    with d_col:
-        drift_fig = go.Figure()
-        drift_fig.add_trace(
-            go.Scatter(
-                x=prof.kalman.annualized_drift.index,
-                y=prof.kalman.annualized_drift.values * 100.0,
-                mode="lines",
-                name="Kalman Instantaneous Drift (%)",
-                line={"color": "#22C55E", "width": 2.0},
-            )
-        )
-        drift_fig.add_hline(y=0.0, line_dash="dash", line_color="#94A3B8")
-        drift_fig.update_layout(
-            title="Kalman Filter Time-Varying Annualized Trend Drift (%)",
-            xaxis_title="Date",
-            yaxis_title="Instantaneous Annualized Drift (%)",
-            height=340,
-        )
-        st.plotly_chart(drift_fig, width="stretch")
-
-    with r_col:
-        log_lags = np.log(prof.hurst.lags)
-        log_rs = np.log(prof.hurst.rs_values)
-        fit_line = prof.hurst.hurst_exponent * log_lags + (np.mean(log_rs) - prof.hurst.hurst_exponent * np.mean(log_lags))
-        rw_line = 0.50 * log_lags + (np.mean(log_rs) - 0.50 * np.mean(log_lags))
-        hurst_fig = go.Figure()
-        hurst_fig.add_trace(
-            go.Scatter(
-                x=log_lags,
-                y=log_rs,
-                mode="markers",
-                name="Empirical log(R/S)",
-                marker={"size": 9, "color": "#38BDF8"},
-            )
-        )
-        hurst_fig.add_trace(
-            go.Scatter(
-                x=log_lags,
-                y=fit_line,
-                mode="lines",
-                name=f"Fitted Slope H = {prof.hurst.hurst_exponent:.3f} (R²={prof.hurst.r_squared:.3f})",
-                line={"color": "#22C55E", "width": 2.4},
-            )
-        )
-        hurst_fig.add_trace(
-            go.Scatter(
-                x=log_lags,
-                y=rw_line,
-                mode="lines",
-                name="Random Walk Benchmark (H = 0.50)",
-                line={"color": "#F59E0B", "dash": "dash"},
-            )
-        )
-        hurst_fig.update_layout(
-            title=f"Rescaled Range (R/S) Fractal Scaling | VR(5D)={prof.hurst.variance_ratio_5d:.2f}, VR(21D)={prof.hurst.variance_ratio_21d:.2f}",
-            xaxis_title="log(Lag Window)",
-            yaxis_title="log(R/S Statistic)",
-            height=340,
-        )
-        st.plotly_chart(hurst_fig, width="stretch")
-
-    stats_df = pd.DataFrame(
+    render_glossary_expander(
+        "Plain-English Guide — Random Matrix Theory & Hierarchical Risk Parity",
         [
-            {"Metric": "1-Month / 3-Month / 6-Month Return", "Value": f"{_format_pct(prof.return_1m)} / {_format_pct(prof.return_3m)} / {_format_pct(prof.return_6m)}"},
-            {"Metric": "1-Year Return / 3-Year CAGR / Full CAGR", "Value": f"{_format_pct(prof.return_1y)} / {_format_pct(prof.cagr_3y)} / {_format_pct(prof.cagr_full)}"},
-            {"Metric": "Distance from 52-Week High", "Value": _format_pct(prof.distance_from_52w_high)},
-            {"Metric": "Return Distribution Skewness / Excess Kurtosis", "Value": f"{prof.skewness:+.3f} / {prof.excess_kurtosis:+.3f} (Jarque-Bera p={prof.jarque_bera_pvalue:.4g})"},
-            {"Metric": "Ornstein-Uhlenbeck Mean-Reversion Speed (θ) & Half-Life", "Value": f"θ = {prof.ou.theta:.4f} | Half-Life = {_format_num(prof.ou.half_life_days, 1)} trading days"},
-            {"Metric": "EM Calm Regime Vol vs. High-Vol Stress Regime Vol", "Value": f"{_format_pct(prof.regimes.calm_annualized_vol)} vs. {_format_pct(prof.regimes.stress_annualized_vol)}"},
-            {"Metric": "Regime Persistence P(Calm→Calm) / P(Stress→Stress)", "Value": f"{prof.regimes.transition_matrix[0, 0]:.1%} / {prof.regimes.transition_matrix[1, 1]:.1%}"},
-        ]
+            ("Marchenko-Pastur Law", "Physics-inspired math proving how large random noise correlations can look by pure chance. Anything above λ+ is real market/sector structure."),
+            ("Quasi-Diagonalization", "Reorders the correlation matrix so stocks that move together (e.g., private banks or IT exporters) sit next to each other in glowing blocks."),
+            ("Recursive Bisection (HRP)", "Splits the stock tree in half repeatedly and allocates more capital to calmer clusters — avoiding the matrix-inversion blowups of classic Markowitz."),
+        ],
     )
-    st.dataframe(stats_df, width="stretch", hide_index=True)
+    return port.weights
 
 
 def _render_risk_tab(
@@ -1260,7 +1321,7 @@ def _render_risk_tab(
 ) -> None:
     asset_returns = stock_prices.pct_change(fill_method=None).dropna(how="any")
     target_choices = list(optimized_weights.keys()) + ["Latest Factor Strategy Holdings"]
-    selected_port = st.selectbox("Portfolio for Tail-Risk, Student-t VaR & Stress Testing", target_choices)
+    selected_port = st.selectbox("Choose Portfolio to Stress-Test", target_choices)
     if selected_port == "Latest Factor Strategy Holdings":
         weights = primary_backtest.weights_history.iloc[-1].reindex(asset_returns.columns).fillna(0.0)
         port_returns = primary_backtest.net_returns
@@ -1294,41 +1355,80 @@ def _render_risk_tab(
         degrees_of_freedom=student_t_df,
     )
 
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric(f"Gaussian MC VaR 99% ({horizon_days}D)", _format_pct(mc_gauss.var_99))
-    k2.metric(f"Student-t MC VaR 99% (df={student_t_df:.0f})", _format_pct(mc_t.var_99))
-    k3.metric(f"Student-t MC CVaR 99%", _format_pct(mc_t.cvar_99))
-    k4.metric(f"Historical CVaR 99% ({horizon_days}D)", _format_pct(hist_99.cvar))
+    loss_10l_95 = mc_t.var_95 * 1000000.0
+    loss_10l_99 = mc_t.cvar_99 * 1000000.0
+    render_insight_callout(
+        title=f"Tail-Risk Reality Check — What a Bad {horizon_days}-Day Shock Looks Like on ₹10,00,000",
+        body=(
+            f"Under fat-tailed Student-t simulation (df={student_t_df:.0f}), a 1-in-20 bad {horizon_days}-day event risks losing "
+            f"₹{loss_10l_95:,.0f} ({mc_t.var_95:.2%}), while an extreme 1-in-100 crash averages ₹{loss_10l_99:,.0f} ({mc_t.cvar_99:.2%} CVaR). "
+            f"Notice how Student-t 99% CVaR ({mc_t.cvar_99:.2%}) captures heavier crash risk than a standard Gaussian bell curve ({mc_gauss.cvar_99:.2%})."
+        ),
+        tone="amber",
+    )
+
+    render_kpi_grid(
+        [
+            KPICardData(
+                label=f"Gaussian MC 99% VaR ({horizon_days}D)",
+                value=_format_pct(mc_gauss.var_99),
+                delta=f"CVaR {_format_pct(mc_gauss.cvar_99)}",
+                delta_tone="neutral",
+                subtitle="Correlated normal-distribution worst 1% loss threshold.",
+            ),
+            KPICardData(
+                label=f"Student-t 99% VaR (df={student_t_df:.0f})",
+                value=_format_pct(mc_t.var_99),
+                delta=f"CVaR {_format_pct(mc_t.cvar_99)}",
+                delta_tone="neg",
+                subtitle="Fat-tail Cholesky simulation built for real equity crashes.",
+            ),
+            KPICardData(
+                label=f"Historical 95% VaR ({horizon_days}D)",
+                value=_format_pct(hist_95.var),
+                delta=f"CVaR {_format_pct(hist_95.cvar)}",
+                delta_tone="neutral",
+                subtitle="Actual worst 5% loss observed in NSE history.",
+            ),
+            KPICardData(
+                label=f"Historical 99% CVaR ({horizon_days}D)",
+                value=_format_pct(hist_99.cvar),
+                delta=f"VaR {_format_pct(hist_99.var)}",
+                delta_tone="neg",
+                subtitle="Average loss during the worst 1% of historical trading days.",
+            ),
+        ]
+    )
 
     var_table = pd.DataFrame(
         [
             {
-                "Method": "Historical Simulation",
+                "Risk Engine": "Historical Empirical Simulation",
                 "95% VaR": hist_95.var,
-                "95% CVaR (ES)": hist_95.cvar,
+                "95% CVaR (Expected Shortfall)": hist_95.cvar,
                 "99% VaR": hist_99.var,
-                "99% CVaR (ES)": hist_99.cvar,
+                "99% CVaR (Expected Shortfall)": hist_99.cvar,
             },
             {
-                "Method": "Parametric (Gaussian)",
+                "Risk Engine": "Parametric Gaussian (Variance-Covariance)",
                 "95% VaR": param_95.var,
-                "95% CVaR (ES)": param_95.cvar,
+                "95% CVaR (Expected Shortfall)": param_95.cvar,
                 "99% VaR": param_99.var,
-                "99% CVaR (ES)": param_99.cvar,
+                "99% CVaR (Expected Shortfall)": param_99.cvar,
             },
             {
-                "Method": f"Cholesky Monte Carlo — Gaussian ({n_simulations:,} paths)",
+                "Risk Engine": f"Cholesky Monte Carlo — Gaussian ({n_simulations:,} paths)",
                 "95% VaR": mc_gauss.var_95,
-                "95% CVaR (ES)": mc_gauss.cvar_95,
+                "95% CVaR (Expected Shortfall)": mc_gauss.cvar_95,
                 "99% VaR": mc_gauss.var_99,
-                "99% CVaR (ES)": mc_gauss.cvar_99,
+                "99% CVaR (Expected Shortfall)": mc_gauss.cvar_99,
             },
             {
-                "Method": f"Cholesky Monte Carlo — Student-t df={student_t_df:.0f} ({n_simulations:,} paths)",
+                "Risk Engine": f"Cholesky Monte Carlo — Student-t df={student_t_df:.0f} ({n_simulations:,} paths)",
                 "95% VaR": mc_t.var_95,
-                "95% CVaR (ES)": mc_t.cvar_95,
+                "95% CVaR (Expected Shortfall)": mc_t.cvar_95,
                 "99% VaR": mc_t.var_99,
-                "99% CVaR (ES)": mc_t.cvar_99,
+                "99% CVaR (Expected Shortfall)": mc_t.cvar_99,
             },
         ]
     )
@@ -1336,9 +1436,9 @@ def _render_risk_tab(
         var_table.style.format(
             {
                 "95% VaR": "{:.2%}",
-                "95% CVaR (ES)": "{:.2%}",
+                "95% CVaR (Expected Shortfall)": "{:.2%}",
                 "99% VaR": "{:.2%}",
-                "99% CVaR (ES)": "{:.2%}",
+                "99% CVaR (Expected Shortfall)": "{:.2%}",
             }
         ),
         width="stretch",
@@ -1351,8 +1451,8 @@ def _render_risk_tab(
             x=mc_gauss.simulated_returns * 100.0,
             nbinsx=80,
             name="Gaussian Cholesky Paths",
-            marker_color="#3B82F6",
-            opacity=0.55,
+            marker_color=GROWW_INDIGO,
+            opacity=0.52,
         )
     )
     hist_fig.add_trace(
@@ -1360,49 +1460,53 @@ def _render_risk_tab(
             x=mc_t.simulated_returns * 100.0,
             nbinsx=80,
             name=f"Fat-Tail Student-t (df={student_t_df:.0f}) Paths",
-            marker_color="#F97316",
-            opacity=0.45,
+            marker_color=GROWW_CORAL,
+            opacity=0.48,
         )
     )
     hist_fig.add_vline(
         x=-mc_gauss.cvar_99 * 100.0,
         line_width=2,
         line_dash="dash",
-        line_color="#60A5FA",
-        annotation_text=f"Gauss 99% CVaR: {mc_gauss.cvar_99:.2%}",
+        line_color=GROWW_SKY,
+        annotation_text=f"Gauss 99% CVaR: -{mc_gauss.cvar_99:.2%}",
         annotation_position="top left",
     )
     hist_fig.add_vline(
         x=-mc_t.cvar_99 * 100.0,
         line_width=2,
         line_dash="solid",
-        line_color="#EF4444",
-        annotation_text=f"Student-t 99% CVaR: {mc_t.cvar_99:.2%}",
+        line_color=GROWW_CORAL,
+        annotation_text=f"Student-t 99% CVaR: -{mc_t.cvar_99:.2%}",
         annotation_position="bottom left",
     )
-    hist_fig.update_layout(
-        barmode="overlay",
-        title=f"Gaussian vs. Fat-Tail Student-t {horizon_days}-Day Return Distribution ({n_simulations:,} Paths)",
-        xaxis_title=f"{horizon_days}-Day Portfolio Return (%)",
-        yaxis_title="Simulation Frequency",
+    apply_groww_plotly_theme(
+        hist_fig,
+        title=f"Simulated {horizon_days}-Day Portfolio P&L Distribution — Gaussian vs. Fat-Tail Student-t",
+        xaxis_title=f"{horizon_days}-Day Return (%)",
+        yaxis_title="Simulated Paths",
         height=420,
     )
+    hist_fig.update_layout(barmode="overlay", hovermode="closest")
     st.plotly_chart(hist_fig, width="stretch")
 
     bench_ret = benchmark_prices.pct_change(fill_method=None).dropna() if not benchmark_prices.empty else None
     stress_results = compute_historical_stress_tests(port_returns, benchmark_returns=bench_ret)
     if stress_results:
-        st.subheader("Indian Market Historical Crisis Stress-Test Replay")
+        render_section_header(
+            "Indian Market Crisis Stress-Test Replay",
+            "Replays how your selected portfolio held up compared to Nifty 50 across real Indian equity selloffs.",
+        )
         stress_df = pd.DataFrame(
             [
                 {
-                    "Stress Regime": s.regime,
-                    "Window": f"{s.start_date} → {s.end_date}",
+                    "Crisis Regime": s.regime,
+                    "Date Window": f"{s.start_date} → {s.end_date}",
                     "Trading Days": s.trading_days,
                     "Portfolio Return": s.portfolio_return,
                     "Nifty 50 Return": s.benchmark_return,
-                    "Relative Outperformance": s.relative_outperformance,
-                    "Intra-Regime Max DD": s.portfolio_max_drawdown,
+                    "Relative Edge": s.relative_outperformance,
+                    "Intra-Crisis Max DD": s.portfolio_max_drawdown,
                 }
                 for s in stress_results
             ]
@@ -1412,8 +1516,8 @@ def _render_risk_tab(
                 {
                     "Portfolio Return": "{:+.2%}",
                     "Nifty 50 Return": "{:+.2%}",
-                    "Relative Outperformance": "{:+.2%}",
-                    "Intra-Regime Max DD": "{:.2%}",
+                    "Relative Edge": "{:+.2%}",
+                    "Intra-Crisis Max DD": "{:.2%}",
                 },
                 na_rep="N/A",
             ),
@@ -1433,7 +1537,13 @@ def _render_risk_tab(
             y="Cumulative Return (%)",
             color="Series",
             barmode="group",
-            title="Crisis Regime Replay — Portfolio vs. Nifty 50 (%)",
+            color_discrete_sequence=[GROWW_MINT, GROWW_AMBER],
+        )
+        apply_groww_plotly_theme(
+            stress_fig,
+            title="Crisis Drawdown Comparison — Selected Portfolio vs. Nifty 50 (%)",
+            xaxis_title="Historical Stress Event",
+            yaxis_title="Cumulative Return (%)",
             height=350,
         )
         st.plotly_chart(stress_fig, width="stretch")
@@ -1449,15 +1559,16 @@ def _render_risk_tab(
                     y=r_beta.values,
                     mode="lines",
                     name="126-Day Rolling Beta",
-                    line={"color": "#38BDF8", "width": 2.2},
+                    line={"color": GROWW_SKY, "width": 2.2},
                 )
             )
-            beta_fig.add_hline(y=1.0, line_dash="dash", line_color="#94A3B8")
-            beta_fig.update_layout(
-                title="126-Day Rolling Beta vs. Nifty 50 (^NSEI)",
+            beta_fig.add_hline(y=1.0, line_dash="dash", line_color="#64748B")
+            apply_groww_plotly_theme(
+                beta_fig,
+                title="126-Day Rolling Market Sensitivity (Beta vs. Nifty 50)",
                 xaxis_title="Date",
                 yaxis_title="Beta",
-                height=350,
+                height=340,
             )
             st.plotly_chart(beta_fig, width="stretch")
 
@@ -1470,7 +1581,7 @@ def _render_risk_tab(
                 y=r_vol.values * 100.0,
                 mode="lines",
                 name="Portfolio 63D Vol",
-                line={"color": "#A855F7", "width": 2.2},
+                line={"color": GROWW_PURPLE, "width": 2.2},
             )
         )
         if bench_ret is not None:
@@ -1481,14 +1592,15 @@ def _render_risk_tab(
                     y=b_vol.values * 100.0,
                     mode="lines",
                     name="Nifty 50 63D Vol",
-                    line={"color": "#F59E0B", "dash": "dash"},
+                    line={"color": GROWW_AMBER, "dash": "dash", "width": 1.8},
                 )
             )
-        vol_fig.update_layout(
+        apply_groww_plotly_theme(
+            vol_fig,
             title="63-Day Rolling Annualized Volatility (%)",
             xaxis_title="Date",
             yaxis_title="Volatility (%)",
-            height=350,
+            height=340,
         )
         st.plotly_chart(vol_fig, width="stretch")
 
@@ -1498,27 +1610,375 @@ def _render_risk_tab(
         corr_matrix.to_numpy(),
         x=short_names,
         y=short_names,
-        color_continuous_scale="RdBu_r",
+        color_continuous_scale=[[0.0, "#EB5B3C"], [0.5, "#1B1F24"], [1.0, "#00D09C"]],
         zmin=-1.0,
         zmax=1.0,
+    )
+    apply_groww_plotly_theme(
+        corr_fig,
         title="NSE Universe Pairwise Daily Return Correlation Matrix",
         height=520,
     )
+    corr_fig.update_layout(hovermode="closest")
     st.plotly_chart(corr_fig, width="stretch")
+
+
+def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
+    render_insight_callout(
+        title="Stochastic Stock & 7-Year Historical Trend Lab",
+        body=(
+            "Screen every NSE stock by its mathematical DNA — fractal trend memory (Hurst H), GARCH(1,1) volatility clustering, "
+            "Kalman-filtered real trend speed, Ornstein-Uhlenbeck mean-reversion half-life, and EM crash-regime probability — then pick any stock below for a Groww-style deep dive."
+        ),
+        tone="mint",
+    )
+
+    with st.spinner("Running GARCH(1,1) MLE, Hurst R/S, Kalman Filter, OU, and EM volatility models across universe..."):
+        summary_df, profiles = cached_universe_stochastics(stock_prices)
+
+    if summary_df.empty:
+        st.warning("Insufficient historical price data for stochastic stock modeling.")
+        return
+
+    render_section_header(
+        "NSE Universe Quantitative Screener",
+        "Sorted by Hurst Exponent (H > 0.55 indicates persistent multi-month trend behavior; H < 0.45 indicates mean reversion).",
+    )
+    st.dataframe(
+        summary_df.style.format(
+            {
+                "Latest Price": "₹{:,.2f}",
+                "1Y Return": "{:+.2%}",
+                "3Y CAGR": "{:+.2%}",
+                "Full CAGR": "{:+.2%}",
+                "Kalman Drift": "{:+.2%}",
+                "Hurst (H)": "{:.3f}",
+                "GARCH Vol": "{:.2%}",
+                "Long-Run Vol": "{:.2%}",
+                "GARCH Persistence": "{:.3f}",
+                "OU Half-Life (D)": "{:.1f}",
+                "Trend Z-Score": "{:+.2f}",
+                "Excess Kurtosis": "{:.2f}",
+                "Stress Prob": "{:.1%}",
+            },
+            na_rep="N/A",
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+    st.download_button(
+        label="Export Universe Stochastic Screener (CSV)",
+        data=summary_df.to_csv(index=False).encode("utf-8"),
+        file_name="nse_stochastic_screener.csv",
+        mime="text/csv",
+    )
+
+    st.divider()
+    available_tickers = list(profiles.keys())
+    selected_ticker = st.selectbox(
+        "Select Any NSE Stock for Deep-Dive Historical & Mathematical Analysis",
+        options=available_tickers,
+        format_func=lambda t: f"{t.replace('.NS', '')}  ·  {SECTOR_MAP.get(t, 'NSE Equity')}",
+        index=0,
+    )
+    prof = profiles[selected_ticker]
+    price_series = stock_prices[selected_ticker].dropna().sort_index()
+    sma50_series = price_series.rolling(50).mean()
+    sma200_series = price_series.rolling(200).mean()
+    recent_52w = price_series.iloc[-min(252, price_series.shape[0]) :]
+    low_52w = float(recent_52w.min())
+    high_52w = float(recent_52w.max())
+
+    render_stock_header_card(
+        ticker=selected_ticker,
+        sector=SECTOR_MAP.get(selected_ticker, "NSE Equity"),
+        latest_price=prof.latest_price,
+        return_1y=prof.return_1y,
+        cagr_full=prof.cagr_full,
+        trend_signal=prof.trend_signal,
+        fractal_regime=prof.hurst.regime_label,
+        low_52w=low_52w,
+        high_52w=high_52w,
+    )
+
+    vol_status = "elevated above" if prof.garch.current_volatility > prof.garch.long_run_volatility else "calmer than"
+    z_desc = "stretched above" if prof.ou.current_zscore > 0.75 else ("discounted below" if prof.ou.current_zscore < -0.75 else "near")
+    render_insight_callout(
+        title=f"Plain-English Stock Diagnosis — {selected_ticker.replace('.NS', '')}",
+        body=(
+            f"{selected_ticker.replace('.NS', '')} is currently in a {prof.trend_signal} with a Kalman-smoothed annualized drift of "
+            f"{prof.kalman.current_annualized_drift:+.1%}/yr and trades {z_desc} its 7-year log-linear trend (Z = {prof.ou.current_zscore:+.2f}). "
+            f"Its Hurst Exponent ({prof.hurst.hurst_exponent:.3f}) classifies it as {prof.hurst.regime_label}. "
+            f"GARCH(1,1) conditional volatility ({prof.garch.current_volatility:.1%}) is {vol_status} its long-run equilibrium ({prof.garch.long_run_volatility:.1%}), "
+            f"with a {float(prof.regimes.stress_probability.iloc[-1]):.0%} probability of currently being in a high-volatility stress regime."
+        ),
+        tone="mint" if "Up" in prof.trend_signal or "Bullish" in prof.trend_signal else "amber",
+    )
+
+    render_kpi_grid(
+        [
+            KPICardData(
+                label="Hurst Exponent (H)",
+                value=_format_num(prof.hurst.hurst_exponent, 3),
+                delta=f"VR(21D) {prof.hurst.variance_ratio_21d:.2f}",
+                delta_tone="pos" if prof.hurst.hurst_exponent >= 0.55 else "neutral",
+                subtitle=">0.55 trending, ~0.50 random walk, <0.45 mean-reverting.",
+            ),
+            KPICardData(
+                label="GARCH(1,1) Volatility",
+                value=_format_pct(prof.garch.current_volatility),
+                delta=f"LR {_format_pct(prof.garch.long_run_volatility)}",
+                delta_tone="neg" if prof.garch.current_volatility > prof.garch.long_run_volatility else "pos",
+                subtitle=f"Persistence α+β = {prof.garch.persistence:.3f} (volatility clustering strength).",
+            ),
+            KPICardData(
+                label="Kalman Trend Drift",
+                value=_format_pct(prof.kalman.current_annualized_drift, signed=True),
+                delta=f"Z {prof.ou.current_zscore:+.2f}",
+                delta_tone="pos" if prof.kalman.current_annualized_drift >= 0.0 else "neg",
+                subtitle="Noise-filtered instantaneous yearly growth rate.",
+            ),
+            KPICardData(
+                label="OU Reversion Half-Life",
+                value=f"{_format_num(prof.ou.half_life_days, 1)}d" if prof.ou.half_life_days else "N/A",
+                delta=f"Kurt {prof.excess_kurtosis:+.1f}",
+                delta_tone="neutral",
+                subtitle="Average trading days for price deviations from trend to halve.",
+            ),
+            KPICardData(
+                label="EM Stress Probability",
+                value=_format_pct(float(prof.regimes.stress_probability.iloc[-1])),
+                delta=f"Hist {_format_pct(prof.regimes.stress_fraction)}",
+                delta_tone="neg" if float(prof.regimes.stress_probability.iloc[-1]) >= 0.5 else "pos",
+                subtitle="Likelihood of currently sitting in the high-volatility crash regime.",
+            ),
+        ]
+    )
+
+    price_fig = go.Figure()
+    price_fig.add_trace(
+        go.Scatter(
+            x=price_series.index,
+            y=price_series.values,
+            mode="lines",
+            name=f"{selected_ticker.replace('.NS', '')} Price (₹)",
+            line={"color": "#E2E8F0", "width": 1.8},
+        )
+    )
+    price_fig.add_trace(
+        go.Scatter(
+            x=prof.kalman.filtered_price.index,
+            y=prof.kalman.filtered_price.values,
+            mode="lines",
+            name="Kalman Denoised Trend",
+            line={"color": GROWW_MINT, "width": 2.6},
+        )
+    )
+    price_fig.add_trace(
+        go.Scatter(
+            x=sma50_series.index,
+            y=sma50_series.values,
+            mode="lines",
+            name="50-Day SMA",
+            line={"color": GROWW_INDIGO, "width": 1.4, "dash": "dot"},
+        )
+    )
+    price_fig.add_trace(
+        go.Scatter(
+            x=sma200_series.index,
+            y=sma200_series.values,
+            mode="lines",
+            name="200-Day SMA",
+            line={"color": GROWW_AMBER, "width": 1.6, "dash": "dash"},
+        )
+    )
+    stress_mask = prof.regimes.stress_probability >= 0.65
+    in_stress = False
+    band_start = None
+    for dt, is_high in stress_mask.items():
+        if bool(is_high) and not in_stress:
+            in_stress = True
+            band_start = dt
+        elif not bool(is_high) and in_stress:
+            in_stress = False
+            price_fig.add_vrect(x0=band_start, x1=dt, fillcolor=GROWW_CORAL, opacity=0.14, line_width=0)
+    if in_stress and band_start is not None:
+        price_fig.add_vrect(x0=band_start, x1=stress_mask.index[-1], fillcolor=GROWW_CORAL, opacity=0.14, line_width=0)
+
+    apply_groww_plotly_theme(
+        price_fig,
+        title=f"{selected_ticker.replace('.NS', '')} — 7-Year Historical Price, Kalman Trend & Stress Regimes (Coral Shaded)",
+        xaxis_title="Date",
+        yaxis_title="Adjusted Price (₹)",
+        height=460,
+        show_range_selector=True,
+    )
+    st.plotly_chart(price_fig, width="stretch")
+
+    g_col, f_col = st.columns(2)
+    with g_col:
+        garch_fig = go.Figure()
+        garch_fig.add_trace(
+            go.Scatter(
+                x=prof.garch.conditional_volatility.index,
+                y=prof.garch.conditional_volatility.values * 100.0,
+                mode="lines",
+                fill="tozeroy",
+                fillcolor="rgba(167, 139, 250, 0.14)",
+                name="GARCH(1,1) Vol (%)",
+                line={"color": GROWW_PURPLE, "width": 2.0},
+            )
+        )
+        garch_fig.add_hline(
+            y=prof.garch.long_run_volatility * 100.0,
+            line_dash="dash",
+            line_color=GROWW_AMBER,
+            annotation_text=f"Long-Run Equilibrium: {prof.garch.long_run_volatility:.1%}",
+        )
+        apply_groww_plotly_theme(
+            garch_fig,
+            title=f"GARCH(1,1) Conditional Volatility History (α={prof.garch.alpha:.3f}, β={prof.garch.beta:.3f})",
+            xaxis_title="Date",
+            yaxis_title="Annualized Volatility (%)",
+            height=350,
+            show_range_selector=True,
+        )
+        st.plotly_chart(garch_fig, width="stretch")
+
+    with f_col:
+        fcast_fig = go.Figure()
+        fcast_fig.add_trace(
+            go.Scatter(
+                x=list(prof.garch.forecast_volatility.index),
+                y=prof.garch.forecast_volatility.values * 100.0,
+                mode="lines+markers",
+                name="21-Day GARCH Forecast (%)",
+                line={"color": GROWW_MINT, "width": 2.5},
+            )
+        )
+        fcast_fig.add_hline(
+            y=prof.garch.long_run_volatility * 100.0,
+            line_dash="dash",
+            line_color=GROWW_AMBER,
+            annotation_text="Mean-Reversion Target",
+        )
+        apply_groww_plotly_theme(
+            fcast_fig,
+            title="21-Trading-Day Forward Volatility Forecast Term Structure",
+            xaxis_title="Trading Days Ahead",
+            yaxis_title="Forecast Volatility (%)",
+            height=350,
+        )
+        st.plotly_chart(fcast_fig, width="stretch")
+
+    d_col, r_col = st.columns(2)
+    with d_col:
+        drift_fig = go.Figure()
+        drift_fig.add_trace(
+            go.Scatter(
+                x=prof.kalman.annualized_drift.index,
+                y=prof.kalman.annualized_drift.values * 100.0,
+                mode="lines",
+                fill="tozeroy",
+                fillcolor="rgba(0, 208, 156, 0.12)",
+                name="Kalman Instantaneous Drift (%)",
+                line={"color": GROWW_MINT, "width": 2.0},
+            )
+        )
+        drift_fig.add_hline(y=0.0, line_dash="dash", line_color="#64748B")
+        apply_groww_plotly_theme(
+            drift_fig,
+            title="Kalman Filter Time-Varying Annualized Growth Rate (%)",
+            xaxis_title="Date",
+            yaxis_title="Instantaneous Drift (%)",
+            height=340,
+        )
+        st.plotly_chart(drift_fig, width="stretch")
+
+    with r_col:
+        log_lags = np.log(prof.hurst.lags)
+        log_rs = np.log(prof.hurst.rs_values)
+        fit_line = prof.hurst.hurst_exponent * log_lags + (np.mean(log_rs) - prof.hurst.hurst_exponent * np.mean(log_lags))
+        rw_line = 0.50 * log_lags + (np.mean(log_rs) - 0.50 * np.mean(log_lags))
+        hurst_fig = go.Figure()
+        hurst_fig.add_trace(
+            go.Scatter(
+                x=log_lags,
+                y=log_rs,
+                mode="markers",
+                name="Empirical log(R/S)",
+                marker={"size": 9, "color": GROWW_SKY},
+            )
+        )
+        hurst_fig.add_trace(
+            go.Scatter(
+                x=log_lags,
+                y=fit_line,
+                mode="lines",
+                name=f"Fitted Slope H = {prof.hurst.hurst_exponent:.3f} (R²={prof.hurst.r_squared:.3f})",
+                line={"color": GROWW_MINT, "width": 2.5},
+            )
+        )
+        hurst_fig.add_trace(
+            go.Scatter(
+                x=log_lags,
+                y=rw_line,
+                mode="lines",
+                name="Random Walk (H = 0.50)",
+                line={"color": GROWW_AMBER, "dash": "dash"},
+            )
+        )
+        apply_groww_plotly_theme(
+            hurst_fig,
+            title=f"Fractal Scaling Plot — Rescaled Range (R/S) | VR(5D)={prof.hurst.variance_ratio_5d:.2f}",
+            xaxis_title="log(Lag Window)",
+            yaxis_title="log(R/S Statistic)",
+            height=340,
+        )
+        hurst_fig.update_layout(hovermode="closest")
+        st.plotly_chart(hurst_fig, width="stretch")
+
+    stats_df = pd.DataFrame(
+        [
+            {"Historical & Mathematical Metric": "Trailing 1M / 3M / 6M Return", "Value": f"{_format_pct(prof.return_1m, True)}  /  {_format_pct(prof.return_3m, True)}  /  {_format_pct(prof.return_6m, True)}"},
+            {"Historical & Mathematical Metric": "1Y Return / 3Y CAGR / Full 7Y CAGR", "Value": f"{_format_pct(prof.return_1y, True)}  /  {_format_pct(prof.cagr_3y, True)}  /  {_format_pct(prof.cagr_full, True)}"},
+            {"Historical & Mathematical Metric": "Distance from 52-Week High", "Value": _format_pct(prof.distance_from_52w_high, True)},
+            {"Historical & Mathematical Metric": "Distribution Skewness & Excess Kurtosis", "Value": f"Skew {prof.skewness:+.3f}  |  Kurtosis {prof.excess_kurtosis:+.2f}  (Jarque-Bera p = {prof.jarque_bera_pvalue:.4g})"},
+            {"Historical & Mathematical Metric": "Ornstein-Uhlenbeck Mean-Reversion Speed (θ) & Half-Life", "Value": f"θ = {prof.ou.theta:.4f}  |  Half-Life = {_format_num(prof.ou.half_life_days, 1)} trading days"},
+            {"Historical & Mathematical Metric": "EM Calm Regime Vol vs. Stress Regime Vol", "Value": f"{_format_pct(prof.regimes.calm_annualized_vol)}  vs.  {_format_pct(prof.regimes.stress_annualized_vol)}"},
+            {"Historical & Mathematical Metric": "Regime Stickiness P(Calm→Calm) / P(Stress→Stress)", "Value": f"{prof.regimes.transition_matrix[0, 0]:.1%}  /  {prof.regimes.transition_matrix[1, 1]:.1%}"},
+        ]
+    )
+    st.dataframe(stats_df, width="stretch", hide_index=True)
+
+    render_glossary_expander(
+        "Plain-English Guide — Understanding These Stochastic Stock Models",
+        [
+            ("GARCH(1,1) Volatility", "Captures 'volatility clustering' — calm markets tend to stay calm and choppy markets stay choppy before slowly mean-reverting to long-run volatility."),
+            ("Hurst Exponent (H)", "A fractal score from 0 to 1. Above 0.55 means trends tend to persist (momentum works); below 0.45 means sharp moves snap back (mean-reversion works)."),
+            ("Kalman Filter", "Originally built for spacecraft navigation; here it separates true underlying price trend from daily market noise without lagging as much as a 200-day moving average."),
+            ("Ornstein-Uhlenbeck Half-Life", "Measures how many trading days it typically takes for a stretched stock to revert halfway back to its long-term trend line."),
+            ("EM Volatility Regimes", "Automatically detects quiet bull periods vs. turbulent panic episodes (coral shaded zones on the price chart) and computes how sticky each regime is."),
+        ],
+    )
 
 
 def _render_factor_ic_tab(
     stock_prices: pd.DataFrame,
     fundamentals: pd.DataFrame,
 ) -> None:
-    st.subheader("Cross-Sectional Factor Efficacy — Spearman Rank IC & ICIR")
-    st.caption(
-        "Evaluates predictive Spearman rank correlation between strictly causal factor z-scores at date t and subsequent forward stock returns over t → t+H."
+    render_insight_callout(
+        title="How Quants Prove a Factor Actually Predicts Returns (Rank IC & ICIR)",
+        body=(
+            "Information Coefficient (Rank IC) measures the Spearman rank correlation between a factor's stock ranking today and actual future returns over the next 1 month (21D) or 1 quarter (63D). "
+            "An average Rank IC above +0.03 with a steady upward cumulative line indicates genuine cross-sectional predictive power."
+        ),
+        tone="indigo",
     )
     fwd_horizon = st.radio(
-        "Forward Evaluation Horizon (Trading Days)",
+        "Forward Prediction Horizon",
         options=[21, 63],
-        format_func=lambda d: "1-Month (21D)" if d == 21 else "1-Quarter (63D)",
+        format_func=lambda d: "1-Month Ahead (21 Trading Days)" if d == 21 else "1-Quarter Ahead (63 Trading Days)",
         horizontal=True,
         index=1,
     )
@@ -1543,39 +2003,47 @@ def _render_factor_ic_tab(
         hide_index=True,
     )
 
-    ic_bar = px.bar(
-        ic_report.summary,
-        x="Factor",
-        y="ICIR",
-        color="Mean Rank IC",
-        color_continuous_scale="RdYlGn",
-        color_continuous_midpoint=0.0,
-        title=f"Factor Information Coefficient Information Ratio (ICIR — {fwd_horizon}D Horizon)",
-        height=360,
-    )
-    st.plotly_chart(ic_bar, width="stretch")
-
-    if not ic_report.ic_timeseries.empty:
-        cum_ic = ic_report.ic_timeseries.fillna(0.0).cumsum()
-        cum_fig = go.Figure()
-        for col in cum_ic.columns:
-            cum_fig.add_trace(
-                go.Scatter(
-                    x=cum_ic.index,
-                    y=cum_ic[col],
-                    mode="lines",
-                    name=col.replace("_", " ").title(),
-                    line={"width": 2.8 if col == "composite" else 1.8},
-                )
-            )
-        cum_fig.update_layout(
-            title=f"Cumulative Rank IC Trajectory ({fwd_horizon}D Forward Returns)",
-            xaxis_title="Signal Date",
-            yaxis_title="Cumulative Spearman Rank IC",
-            hovermode="x unified",
-            height=400,
+    c_left, c_right = st.columns([1, 1.4])
+    with c_left:
+        ic_bar = px.bar(
+            ic_report.summary,
+            x="Factor",
+            y="ICIR",
+            color="Mean Rank IC",
+            color_continuous_scale=[[0.0, "#EB5B3C"], [0.5, "#3A424E"], [1.0, "#00D09C"]],
+            color_continuous_midpoint=0.0,
         )
-        st.plotly_chart(cum_fig, width="stretch")
+        apply_groww_plotly_theme(
+            ic_bar,
+            title=f"Factor Consistency (ICIR — {fwd_horizon}D Horizon)",
+            xaxis_title="Factor Signal",
+            yaxis_title="ICIR (Mean IC / Std IC)",
+            height=380,
+        )
+        st.plotly_chart(ic_bar, width="stretch")
+
+    with c_right:
+        if not ic_report.ic_timeseries.empty:
+            cum_ic = ic_report.ic_timeseries.fillna(0.0).cumsum()
+            cum_fig = go.Figure()
+            for col in cum_ic.columns:
+                cum_fig.add_trace(
+                    go.Scatter(
+                        x=cum_ic.index,
+                        y=cum_ic[col],
+                        mode="lines",
+                        name=col.replace("_", " ").title(),
+                        line={"width": 3.0 if col == "composite" else 1.8, "color": GROWW_MINT if col == "composite" else None},
+                    )
+                )
+            apply_groww_plotly_theme(
+                cum_fig,
+                title=f"Cumulative Rank IC Trajectory ({fwd_horizon}D Forward Returns)",
+                xaxis_title="Signal Date",
+                yaxis_title="Cumulative Spearman IC",
+                height=380,
+            )
+            st.plotly_chart(cum_fig, width="stretch")
 
 
 def _render_audit_tab(
@@ -1583,33 +2051,65 @@ def _render_audit_tab(
     status_df: pd.DataFrame,
     cost_model: IndianTransactionCostModel,
 ) -> None:
-    st.warning(SURVIVORSHIP_BIAS_NOTICE)
+    render_insight_callout(
+        title="Survivorship Bias & Institutional Audit Disclosure",
+        body=SURVIVORSHIP_BIAS_NOTICE,
+        tone="amber",
+    )
     audit = audit_price_series(stock_prices, jump_threshold=0.30)
 
-    a1, a2, a3 = st.columns(3)
-    a1.metric("Tickers Audited", audit.total_tickers)
-    a2.metric("Trading Days Loaded", audit.total_trading_days)
-    a3.metric("Extreme Daily Moves (>=30%)", len(audit.anomalies))
+    render_kpi_grid(
+        [
+            KPICardData(
+                label="Tickers Audited",
+                value=str(audit.total_tickers),
+                subtitle="Active NSE equities verified for price continuity.",
+            ),
+            KPICardData(
+                label="Trading Days Cached",
+                value=f"{audit.total_trading_days:,}",
+                subtitle="Split- and dividend-adjusted closes stored in SQLite.",
+            ),
+            KPICardData(
+                label="Extreme Move Flags (>=30%)",
+                value=str(len(audit.anomalies)),
+                delta="Clean" if len(audit.anomalies) == 0 else "Review",
+                delta_tone="pos" if len(audit.anomalies) == 0 else "neg",
+                subtitle="Automated check for unadjusted splits or data spikes.",
+            ),
+            KPICardData(
+                label="One-Way Indian Tx Cost",
+                value=f"{cost_model.buy_cost_rate * 10000.0:.1f} / {cost_model.sell_cost_rate * 10000.0:.1f} bps",
+                subtitle="Effective buy-leg / sell-leg cost in basis points.",
+            ),
+        ]
+    )
 
-    st.subheader("Indian Delivery Equity Transaction Cost Model")
+    render_section_header(
+        "Indian Delivery Equity Transaction Cost Schedule",
+        "Exact statutory and market-impact fees deducted on every rebalance trade.",
+    )
     cost_df = pd.DataFrame(
         [
-            {"Component": "Brokerage", "Buy (bps)": cost_model.brokerage_bps, "Sell (bps)": cost_model.brokerage_bps},
-            {"Component": "Securities Transaction Tax (STT)", "Buy (bps)": cost_model.stt_bps, "Sell (bps)": cost_model.stt_bps},
-            {"Component": "Exchange + SEBI + GST", "Buy (bps)": cost_model.exchange_sebi_gst_bps, "Sell (bps)": cost_model.exchange_sebi_gst_bps},
-            {"Component": "Stamp Duty", "Buy (bps)": cost_model.stamp_duty_buy_bps, "Sell (bps)": 0.0},
-            {"Component": "Market Impact / Slippage", "Buy (bps)": cost_model.slippage_bps, "Sell (bps)": cost_model.slippage_bps},
+            {"Cost Component": "Brokerage", "Buy Side (bps)": cost_model.brokerage_bps, "Sell Side (bps)": cost_model.brokerage_bps},
+            {"Cost Component": "Securities Transaction Tax (STT — Delivery)", "Buy Side (bps)": cost_model.stt_bps, "Sell Side (bps)": cost_model.stt_bps},
+            {"Cost Component": "NSE Exchange + SEBI + GST", "Buy Side (bps)": cost_model.exchange_sebi_gst_bps, "Sell Side (bps)": cost_model.exchange_sebi_gst_bps},
+            {"Cost Component": "Stamp Duty (Buy Side Only)", "Buy Side (bps)": cost_model.stamp_duty_buy_bps, "Sell Side (bps)": 0.0},
+            {"Cost Component": "Market Impact / Slippage", "Buy Side (bps)": cost_model.slippage_bps, "Sell Side (bps)": cost_model.slippage_bps},
             {
-                "Component": "Total Effective Cost",
-                "Buy (bps)": cost_model.buy_cost_rate * 10000.0,
-                "Sell (bps)": cost_model.sell_cost_rate * 10000.0,
+                "Cost Component": "Total Effective Cost",
+                "Buy Side (bps)": cost_model.buy_cost_rate * 10000.0,
+                "Sell Side (bps)": cost_model.sell_cost_rate * 10000.0,
             },
         ]
     )
     st.dataframe(cost_df, width="stretch", hide_index=True)
 
     if audit.anomalies:
-        st.subheader("Corporate Action / Extreme Return Flags")
+        render_section_header(
+            "Corporate Action / Extreme Return Flags",
+            "Single-day price moves exceeding 30% flagged for manual review.",
+        )
         anom_df = pd.DataFrame(
             [
                 {
@@ -1629,90 +2129,88 @@ def _render_audit_tab(
             hide_index=True,
         )
 
-    st.subheader("SQLite Local Market Cache Status")
+    render_section_header(
+        "SQLite Local Market Cache Coverage",
+        "Ensures instant dashboard reloads and deterministic reproducible backtests.",
+    )
     st.dataframe(status_df, width="stretch", hide_index=True)
 
 
 def main() -> None:
     st.set_page_config(
-        page_title="NSE Quant Portfolio & Risk Engine",
+        page_title="NSE QuantPulse Studio — Portfolio & Risk Analytics",
         page_icon="📈",
         layout="wide",
+        initial_sidebar_state="expanded",
     )
-    st.title("NSE Quantitative Portfolio Optimization & Risk Analytics Engine")
-    st.caption(
-        "Multi-Factor Backtesting & Rank IC | Ledoit-Wolf Markowitz, Black-Litterman & RMT-HRP | "
-        "GARCH(1,1), Hurst, Kalman & EM Regimes | Gaussian & Student-t Cholesky Monte Carlo VaR"
-    )
+    inject_groww_styles()
 
     with st.sidebar:
-        st.header("Universe & Backtest Controls")
-        selected_tickers = st.multiselect(
-            "NSE Equity Universe (.NS)",
-            options=list(DEFAULT_NSE_UNIVERSE),
-            default=list(DEFAULT_NSE_UNIVERSE[:20]),
-        )
-        custom_input = st.text_input("Add Custom NSE Tickers (comma-separated)", value="")
-        if custom_input.strip():
-            extras = [normalize_ticker(x) for x in custom_input.split(",") if x.strip()]
-            selected_tickers = list(dict.fromkeys([*selected_tickers, *extras]))
+        st.markdown("### QuantPulse Controls")
+        st.caption("Configure your NSE universe, strategy rules, Indian transaction costs, and risk models.")
 
-        years_window = st.slider("Historical Window (Years)", min_value=3, max_value=10, value=7)
-        start_date, end_date = default_date_window(years=years_window)
+        with st.expander("1. NSE Universe & Lookback", expanded=True):
+            selected_tickers = st.multiselect(
+                "NSE Equities (.NS)",
+                options=list(DEFAULT_NSE_UNIVERSE),
+                default=list(DEFAULT_NSE_UNIVERSE[:20]),
+            )
+            custom_input = st.text_input("Add Custom NSE Tickers", value="", placeholder="e.g. BAJAJFINSV, ADANIPORTS")
+            if custom_input.strip():
+                extras = [normalize_ticker(x) for x in custom_input.split(",") if x.strip()]
+                selected_tickers = list(dict.fromkeys([*selected_tickers, *extras]))
+            years_window = st.slider("Historical Window (Years)", min_value=3, max_value=10, value=7)
+            start_date, end_date = default_date_window(years=years_window)
 
-        factor_strategy_keys = [
-            "multi_factor",
-            "momentum",
-            "low_volatility",
-            "value",
-            "quality",
-            "equal_weight",
-        ]
-        primary_strategy = st.selectbox(
-            "Primary Factor Strategy",
-            options=factor_strategy_keys,
-            format_func=lambda k: STRATEGY_LABELS[k],
-            index=0,
-        )
-        rebalance_freq = st.radio(
-            "Rebalance Frequency",
-            options=["Q", "M"],
-            format_func=lambda x: "Quarterly" if x == "Q" else "Monthly",
-            horizontal=True,
-        )
-        top_n = st.slider(
-            "Top-N Factor Holdings",
-            min_value=5,
-            max_value=min(20, max(5, len(selected_tickers))),
-            value=min(10, max(5, len(selected_tickers))),
-        )
-        weighting_method = st.selectbox(
-            "Factor Portfolio Weighting",
-            options=["equal", "rank", "inverse_volatility", "min_variance", "max_sharpe", "risk_parity"],
-            index=0,
-        )
-        max_weight = st.slider("Single-Stock Weight Cap (%)", min_value=10, max_value=40, value=15) / 100.0
-        risk_free_rate = st.slider("India Risk-Free Rate (%)", min_value=4.0, max_value=9.0, value=6.5, step=0.25) / 100.0
+        with st.expander("2. Strategy & Portfolio Rules", expanded=True):
+            factor_strategy_keys = [
+                "multi_factor",
+                "momentum",
+                "low_volatility",
+                "value",
+                "quality",
+                "equal_weight",
+            ]
+            primary_strategy = st.selectbox(
+                "Primary Factor Strategy",
+                options=factor_strategy_keys,
+                format_func=lambda k: STRATEGY_LABELS[k],
+                index=0,
+            )
+            rebalance_freq = st.radio(
+                "Rebalance Cadence",
+                options=["Q", "M"],
+                format_func=lambda x: "Quarterly" if x == "Q" else "Monthly",
+                horizontal=True,
+            )
+            top_n = st.slider(
+                "Top-N Factor Holdings",
+                min_value=5,
+                max_value=min(20, max(5, len(selected_tickers))),
+                value=min(10, max(5, len(selected_tickers))),
+            )
+            weighting_method = st.selectbox(
+                "Holding Weight Scheme",
+                options=["equal", "rank", "inverse_volatility", "min_variance", "max_sharpe", "risk_parity"],
+                index=0,
+            )
+            max_weight = st.slider("Max Single-Stock Cap (%)", min_value=10, max_value=40, value=15) / 100.0
+            risk_free_rate = st.slider("India Risk-Free Rate (%)", min_value=4.0, max_value=9.0, value=6.5, step=0.25) / 100.0
+            use_ledoit_wolf = st.checkbox("Analytical Ledoit-Wolf Shrinkage", value=True)
+            enable_vol_target = st.checkbox("Causal Volatility Targeting Overlay", value=False)
+            target_vol: float | None = None
+            if enable_vol_target:
+                target_vol = st.slider("Target Annual Volatility (%)", min_value=8, max_value=20, value=12) / 100.0
 
-        use_ledoit_wolf = st.checkbox("Use Analytical Ledoit-Wolf Shrinkage", value=True)
-        enable_vol_target = st.checkbox("Enable Causal Volatility Targeting", value=False)
-        target_vol: float | None = None
-        if enable_vol_target:
-            target_vol = st.slider("Target Annualized Volatility (%)", min_value=8, max_value=20, value=12) / 100.0
+        with st.expander("3. Indian Costs & Tail-Risk Engine", expanded=False):
+            brokerage_bps = st.number_input("Brokerage (bps)", min_value=0.0, max_value=50.0, value=3.0, step=0.5)
+            stt_bps = st.number_input("STT Delivery (bps)", min_value=0.0, max_value=50.0, value=10.0, step=1.0)
+            slippage_bps = st.number_input("Slippage (bps)", min_value=0.0, max_value=50.0, value=5.0, step=1.0)
+            horizon_days = st.selectbox("VaR Horizon (Days)", options=[1, 5, 10, 21], index=0)
+            n_simulations = st.select_slider("Monte Carlo Paths", options=[2500, 5000, 10000, 25000], value=10000)
+            student_t_df = st.slider("Student-t Degrees of Freedom", min_value=3, max_value=15, value=5)
 
-        st.divider()
-        st.header("Indian Transaction Costs (bps)")
-        brokerage_bps = st.number_input("Brokerage (bps)", min_value=0.0, max_value=50.0, value=3.0, step=0.5)
-        stt_bps = st.number_input("STT Delivery (bps)", min_value=0.0, max_value=50.0, value=10.0, step=1.0)
-        slippage_bps = st.number_input("Slippage (bps)", min_value=0.0, max_value=50.0, value=5.0, step=1.0)
-
-        st.divider()
-        st.header("Monte Carlo VaR Settings")
-        horizon_days = st.selectbox("VaR Horizon (Trading Days)", options=[1, 5, 10, 21], index=0)
-        n_simulations = st.select_slider("Monte Carlo Paths", options=[2500, 5000, 10000, 25000], value=10000)
-        student_t_df = st.slider("Student-t Tail Degrees of Freedom", min_value=3, max_value=15, value=5)
-
-        refresh_clicked = st.button("Refresh SQLite Cache from Yahoo Finance", width="stretch")
+        refresh_clicked = st.button("Refresh Live NSE Data", width="stretch")
 
     if len(selected_tickers) < 5:
         st.error("Select at least 5 NSE tickers to run multi-factor backtests and optimization.")
@@ -1720,8 +2218,9 @@ def main() -> None:
 
     if refresh_clicked:
         load_market_dataset.clear()
+        cached_universe_stochastics.clear()
 
-    with st.spinner("Loading NSE OHLCV prices and fundamentals from SQLite cache / Yahoo Finance..."):
+    with st.spinner("Loading NSE OHLCV prices and lagged fundamentals from SQLite cache..."):
         stock_prices, benchmark_prices, fundamentals, status_df = load_market_dataset(
             tickers=tuple(selected_tickers),
             start_date=start_date,
@@ -1758,16 +2257,36 @@ def main() -> None:
             base_config=base_cfg,
         )
 
+    primary_res = strategy_results[primary_strategy]
+    nifty_cagr_str = (
+        _format_pct(primary_res.benchmark_summary.cagr)
+        if primary_res.benchmark_summary is not None
+        else "N/A"
+    )
+    render_hero_header(
+        n_stocks=stock_prices.shape[1],
+        start_date=stock_prices.index.min().strftime("%b %Y"),
+        end_date=stock_prices.index.max().strftime("%b %Y"),
+        rebalance_label="Quarterly" if rebalance_freq == "Q" else "Monthly",
+        nifty_cagr_text=nifty_cagr_str,
+        primary_strategy_name=STRATEGY_LABELS.get(primary_strategy, primary_strategy),
+        primary_cagr_text=_format_pct(primary_res.net_summary.cagr),
+    )
+
+    pulse_items = _build_market_pulse_cards(stock_prices, benchmark_prices, strategy_results)
+    if pulse_items:
+        render_market_pulse_strip(pulse_items)
+
     tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs(
         [
             "Factor Backtest",
             "Markowitz & Walk-Forward",
-            "Black-Litterman Views",
-            "HRP & Random Matrix Theory",
-            "Tail Risk, Student-t VaR & Stress",
-            "Stochastic Stock & Trend Lab",
-            "Factor Efficacy (Rank IC)",
-            "Data Audit & Methodology",
+            "Black-Litterman",
+            "HRP & RMT",
+            "Tail Risk & Stress",
+            "Stock Trend Lab",
+            "Factor Rank IC",
+            "Audit & Costs",
         ]
     )
 
@@ -1786,7 +2305,7 @@ def main() -> None:
         bl_weights = _render_black_litterman_tab(
             stock_prices=stock_prices,
             benchmark_prices=benchmark_prices,
-            latest_snapshot=strategy_results[primary_strategy].latest_factor_snapshot,
+            latest_snapshot=primary_res.latest_factor_snapshot,
             max_weight=max_weight,
             risk_free_rate=risk_free_rate,
             use_ledoit_wolf=use_ledoit_wolf,
@@ -1805,7 +2324,7 @@ def main() -> None:
             stock_prices=stock_prices,
             benchmark_prices=benchmark_prices,
             optimized_weights=optimized_weights,
-            primary_backtest=strategy_results[primary_strategy],
+            primary_backtest=primary_res,
             horizon_days=int(horizon_days),
             n_simulations=int(n_simulations),
             student_t_df=float(student_t_df),
