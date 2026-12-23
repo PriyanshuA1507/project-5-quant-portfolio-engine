@@ -51,15 +51,35 @@ body,
   flex-shrink: 0;
   background: linear-gradient(180deg, #15193a 0%, #10142e 100%);
   border-right: 1px solid var(--border-subtle);
-  padding: 18px 16px 28px 16px;
+  padding: 18px 16px 48px 16px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   position: sticky;
   top: 0;
   height: 100vh;
   overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(139, 108, 255, 0.45) transparent;
   transition: width 0.22s ease;
+}
+
+.sidebar > * {
+  flex-shrink: 0;
+}
+
+.sidebar::-webkit-scrollbar {
+  width: 6px;
+}
+
+.sidebar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sidebar::-webkit-scrollbar-thumb {
+  background: rgba(139, 108, 255, 0.38);
+  border-radius: 999px;
 }
 
 .sidebar.collapsed {
@@ -207,7 +227,7 @@ body,
   background: rgba(23, 29, 64, 0.8);
   border: 1px solid var(--border-subtle);
   border-radius: 13px;
-  overflow: hidden;
+  flex-shrink: 0;
 }
 
 .accordion-trigger {
