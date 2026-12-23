@@ -14,18 +14,18 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from app.ui_theme import (
-    GROWW_AMBER,
-    GROWW_CORAL,
-    GROWW_INDIGO,
-    GROWW_MINT,
-    GROWW_MUTED,
-    GROWW_PURPLE,
-    GROWW_SKY,
+    QP_AMBER,
+    QP_CORAL,
+    QP_INDIGO,
+    QP_MINT,
+    QP_MUTED,
+    QP_PURPLE,
+    QP_SKY,
     KPICardData,
     WatchlistItem,
-    apply_groww_plotly_theme,
+    apply_quantpulse_plotly_theme,
     get_active_palette,
-    inject_groww_styles,
+    inject_quantpulse_styles,
     render_glossary_expander,
     render_hero_header,
     render_insight_callout,
@@ -498,7 +498,7 @@ def _render_overview_tab(
                 fill="tozeroy",
                 fillcolor="rgba(0, 208, 156, 0.10)",
                 name=f"{strat_name} (Net)",
-                line={"color": GROWW_MINT, "width": 2.8},
+                line={"color": QP_MINT, "width": 2.8},
             )
         )
         if primary.benchmark_equity_curve is not None:
@@ -508,10 +508,10 @@ def _render_overview_tab(
                     y=primary.benchmark_equity_curve * 100.0,
                     mode="lines",
                     name="Nifty 50 (^NSEI)",
-                    line={"color": GROWW_AMBER, "width": 2.2, "dash": "dash"},
+                    line={"color": QP_AMBER, "width": 2.2, "dash": "dash"},
                 )
             )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             ov_fig,
             title=f"Growth of ₹100 — {strat_name} vs. Nifty 50",
             xaxis_title="Date",
@@ -528,10 +528,10 @@ def _render_overview_tab(
                 x=active_w.values * 100.0,
                 y=[t.replace(".NS", "") for t in active_w.index],
                 orientation="h",
-                marker_color=GROWW_INDIGO,
+                marker_color=QP_INDIGO,
             )
         )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             hold_fig,
             title="Current Active Holdings (%)",
             xaxis_title="Weight (%)",
@@ -542,7 +542,7 @@ def _render_overview_tab(
 
     render_section_header(
         "Active NSE Portfolio Watchlist",
-        "Live Groww-style snapshot of top portfolio constituents with ₹ LTP, 1-year change, portfolio weight, and 52-week range position.",
+        "Live snapshot of top portfolio constituents with ₹ LTP, 1-year change, portfolio weight, and 52-week range position.",
     )
     watch_tickers = list(latest_w[latest_w > 1e-4].sort_values(ascending=False).index[:8])
     if not watch_tickers:
@@ -673,7 +673,7 @@ def _render_backtest_tab(
         is_primary = key == primary_strategy
         line_cfg: dict[str, object] = {"width": 3.2 if is_primary else 1.7}
         if is_primary:
-            line_cfg["color"] = GROWW_MINT
+            line_cfg["color"] = QP_MINT
         eq_fig.add_trace(
             go.Scatter(
                 x=res.net_equity_curve.index,
@@ -689,7 +689,7 @@ def _render_backtest_tab(
             y=primary.gross_equity_curve * 100.0,
             mode="lines",
             name=f"{strat_name} (Before Costs)",
-            line={"width": 1.6, "dash": "dot", "color": GROWW_SKY},
+            line={"width": 1.6, "dash": "dot", "color": QP_SKY},
         )
     )
     if primary.benchmark_equity_curve is not None:
@@ -699,10 +699,10 @@ def _render_backtest_tab(
                 y=primary.benchmark_equity_curve * 100.0,
                 mode="lines",
                 name="Nifty 50 (^NSEI)",
-                line={"width": 2.4, "color": GROWW_AMBER, "dash": "dash"},
+                line={"width": 2.4, "color": QP_AMBER, "dash": "dash"},
             )
         )
-    apply_groww_plotly_theme(
+    apply_quantpulse_plotly_theme(
         eq_fig,
         title="Cumulative Wealth Index (₹100 Base, Net of Indian Delivery Costs)",
         xaxis_title="Date",
@@ -723,7 +723,7 @@ def _render_backtest_tab(
                 fill="tozeroy",
                 fillcolor="rgba(235, 91, 60, 0.18)",
                 name=strat_name,
-                line={"color": GROWW_CORAL, "width": 2.0},
+                line={"color": QP_CORAL, "width": 2.0},
             )
         )
         if primary.benchmark_returns is not None:
@@ -734,10 +734,10 @@ def _render_backtest_tab(
                     y=dd_bench.underwater_series * 100.0,
                     mode="lines",
                     name="Nifty 50 (^NSEI)",
-                    line={"color": GROWW_AMBER, "dash": "dash", "width": 1.8},
+                    line={"color": QP_AMBER, "dash": "dash", "width": 1.8},
                 )
             )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             dd_fig,
             title="Pain Chart — Underwater Drawdown (% Below Peak)",
             xaxis_title="Date",
@@ -764,9 +764,9 @@ def _render_backtest_tab(
             y="Return (%)",
             color="Series",
             barmode="group",
-            color_discrete_sequence=[GROWW_MINT, GROWW_AMBER],
+            color_discrete_sequence=[QP_MINT, QP_AMBER],
         )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             cal_fig,
             title="Year-by-Year Calendar Performance (%)",
             xaxis_title="Calendar Year",
@@ -789,7 +789,7 @@ def _render_backtest_tab(
             color_continuous_midpoint=0.0,
             text_auto=".1f",
         )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             heat_fig,
             title=f"{strat_name} — Monthly & YTD Return Heatmap (%)",
             xaxis_title="Month",
@@ -808,10 +808,10 @@ def _render_backtest_tab(
                 fill="tozeroy",
                 fillcolor="rgba(0, 208, 156, 0.16)",
                 name="Equity Exposure (%)",
-                line={"color": GROWW_MINT, "width": 2.0},
+                line={"color": QP_MINT, "width": 2.0},
             )
         )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             exp_fig,
             title="Causal Volatility-Targeting Dynamic Equity Exposure (%)",
             xaxis_title="Date",
@@ -958,7 +958,7 @@ def _render_optimizer_tab(
                 y=ef.frontier_points["expected_return"] * 100.0,
                 mode="lines",
                 name="Efficient Frontier",
-                line={"color": GROWW_MINT, "width": 3.2},
+                line={"color": QP_MINT, "width": 3.2},
             )
         )
     ef_fig.add_trace(
@@ -968,16 +968,16 @@ def _render_optimizer_tab(
             mode="markers+text",
             text=[t.replace(".NS", "") for t in ef.asset_metrics["ticker"]],
             textposition="top center",
-            textfont={"size": 9, "color": GROWW_MUTED},
+            textfont={"size": 9, "color": QP_MUTED},
             name="Individual NSE Stocks",
             marker={"size": 7, "color": "#64748B", "opacity": 0.8},
         )
     )
     special_portfolios = [
-        (ef.max_sharpe, GROWW_MINT, "star", 16),
-        (ef.min_variance, GROWW_AMBER, "diamond", 13),
-        (ef.risk_parity, GROWW_PURPLE, "triangle-up", 13),
-        (ef.equal_weight, GROWW_INDIGO, "circle", 11),
+        (ef.max_sharpe, QP_MINT, "star", 16),
+        (ef.min_variance, QP_AMBER, "diamond", 13),
+        (ef.risk_parity, QP_PURPLE, "triangle-up", 13),
+        (ef.equal_weight, QP_INDIGO, "circle", 11),
     ]
     for port, color, symbol, size in special_portfolios:
         ef_fig.add_trace(
@@ -989,7 +989,7 @@ def _render_optimizer_tab(
                 marker={"size": size, "color": color, "symbol": symbol, "line": {"width": 1.5, "color": "#FFFFFF"}},
             )
         )
-    apply_groww_plotly_theme(
+    apply_quantpulse_plotly_theme(
         ef_fig,
         title="Markowitz Efficient Frontier — Best Possible Return for Every Risk Level",
         xaxis_title="Annualized Volatility / Risk (%)",
@@ -1048,10 +1048,10 @@ def _render_optimizer_tab(
                 x=active_weights.values * 100.0,
                 y=[t.replace(".NS", "") for t in active_weights.index],
                 orientation="h",
-                marker_color=GROWW_MINT,
+                marker_color=QP_MINT,
             )
         )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             w_fig,
             title=f"{selected_name} — Stock Capital Allocation (%)",
             xaxis_title="Portfolio Weight (%)",
@@ -1068,9 +1068,9 @@ def _render_optimizer_tab(
             names=sector_weights.index,
             values=sector_weights.values * 100.0,
             hole=0.52,
-            color_discrete_sequence=[GROWW_MINT, GROWW_INDIGO, GROWW_AMBER, GROWW_PURPLE, GROWW_SKY, GROWW_CORAL],
+            color_discrete_sequence=[QP_MINT, QP_INDIGO, QP_AMBER, QP_PURPLE, QP_SKY, QP_CORAL],
         )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             s_fig,
             title=f"{selected_name} — Sector Exposure Mix (%)",
             height=380,
@@ -1096,9 +1096,9 @@ def _render_optimizer_tab(
         y="Share (%)",
         color="Metric",
         barmode="group",
-        color_discrete_sequence=[GROWW_INDIGO, GROWW_MINT],
+        color_discrete_sequence=[QP_INDIGO, QP_MINT],
     )
-    apply_groww_plotly_theme(
+    apply_quantpulse_plotly_theme(
         rc_fig,
         title=f"{selected_name} — Capital Weight vs. True Risk Contribution (%)",
         xaxis_title="Stock",
@@ -1149,10 +1149,10 @@ def _render_optimizer_tab(
                 y=bench_eq * 100.0,
                 mode="lines",
                 name="Nifty 50 (^NSEI)",
-                line={"width": 2.3, "color": GROWW_AMBER, "dash": "dash"},
+                line={"width": 2.3, "color": QP_AMBER, "dash": "dash"},
             )
         )
-    apply_groww_plotly_theme(
+    apply_quantpulse_plotly_theme(
         wf_fig,
         title="Walk-Forward Out-of-Sample Wealth Growth (₹100 Base, Net of Costs)",
         xaxis_title="Date",
@@ -1348,9 +1348,9 @@ def _render_black_litterman_tab(
             y="Annualized Return (%)",
             color="Estimate",
             barmode="group",
-            color_discrete_sequence=[GROWW_INDIGO, GROWW_MINT],
+            color_discrete_sequence=[QP_INDIGO, QP_MINT],
         )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             ret_fig,
             title="Equilibrium Prior vs. Posterior Return (%)",
             xaxis_title="Stock",
@@ -1361,7 +1361,7 @@ def _render_black_litterman_tab(
 
     with c_right:
         tilts = bl_res.active_tilts.sort_values(ascending=True)
-        tilt_colors = [GROWW_MINT if val >= 0.0 else GROWW_CORAL for val in tilts.values]
+        tilt_colors = [QP_MINT if val >= 0.0 else QP_CORAL for val in tilts.values]
         tilt_fig = go.Figure(
             go.Bar(
                 x=tilts.values * 100.0,
@@ -1371,7 +1371,7 @@ def _render_black_litterman_tab(
             )
         )
         tilt_fig.add_vline(x=0.0, line_color="#64748B", line_width=1)
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             tilt_fig,
             title="Active Portfolio Tilts vs. Prior (pp)",
             xaxis_title="Weight Tilt (Percentage Points)",
@@ -1497,7 +1497,7 @@ def _render_hrp_rmt_tab(
                     x=eig_idx,
                     y=rmt.raw_eigenvalues,
                     name="Empirical Eigenvalues",
-                    marker_color=GROWW_INDIGO,
+                    marker_color=QP_INDIGO,
                     opacity=0.82,
                 )
             )
@@ -1507,16 +1507,16 @@ def _render_hrp_rmt_tab(
                     y=rmt.denoised_eigenvalues,
                     mode="lines+markers",
                     name="Denoised (MP Shrunk)",
-                    line={"color": GROWW_MINT, "width": 2.5},
+                    line={"color": QP_MINT, "width": 2.5},
                 )
             )
             eig_fig.add_hline(
                 y=rmt.lambda_plus,
                 line_dash="dash",
-                line_color=GROWW_CORAL,
+                line_color=QP_CORAL,
                 annotation_text=f"Noise Cutoff λ+ = {rmt.lambda_plus:.2f}",
             )
-            apply_groww_plotly_theme(
+            apply_quantpulse_plotly_theme(
                 eig_fig,
                 title="Correlation Eigenspectrum vs. Marchenko-Pastur Cutoff",
                 xaxis_title="Principal Component Rank",
@@ -1534,7 +1534,7 @@ def _render_hrp_rmt_tab(
                     histnorm="probability density",
                     nbinsx=16,
                     name="Empirical Bulk",
-                    marker_color=GROWW_PURPLE,
+                    marker_color=QP_PURPLE,
                     opacity=0.65,
                 )
             )
@@ -1544,10 +1544,10 @@ def _render_hrp_rmt_tab(
                     y=mp_pdf,
                     mode="lines",
                     name="Theoretical Marchenko-Pastur PDF",
-                    line={"color": GROWW_AMBER, "width": 2.8},
+                    line={"color": QP_AMBER, "width": 2.8},
                 )
             )
-            apply_groww_plotly_theme(
+            apply_quantpulse_plotly_theme(
                 mp_fig,
                 title="Noise Bulk vs. Marchenko-Pastur PDF",
                 xaxis_title="Eigenvalue (λ)",
@@ -1567,7 +1567,7 @@ def _render_hrp_rmt_tab(
             zmin=-1.0,
             zmax=1.0,
         )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             qd_fig,
             title=f"Quasi-Diagonal NSE Clusters ({linkage_method.title()})",
             height=685,
@@ -1590,9 +1590,9 @@ def _render_hrp_rmt_tab(
         y="Weight (%)",
         color="Allocator",
         barmode="group",
-        color_discrete_sequence=[GROWW_MINT, GROWW_PURPLE, GROWW_INDIGO],
+        color_discrete_sequence=[QP_MINT, QP_PURPLE, QP_INDIGO],
     )
-    apply_groww_plotly_theme(
+    apply_quantpulse_plotly_theme(
         comp_fig,
         title="Allocator Comparison — HRP vs. Risk Parity vs. Markowitz Max Sharpe",
         xaxis_title="Stock",
@@ -1760,7 +1760,7 @@ def _render_risk_tab(
             x=mc_gauss.simulated_returns * 100.0,
             nbinsx=80,
             name="Gaussian Cholesky Paths",
-            marker_color=GROWW_INDIGO,
+            marker_color=QP_INDIGO,
             opacity=0.52,
         )
     )
@@ -1769,7 +1769,7 @@ def _render_risk_tab(
             x=mc_t.simulated_returns * 100.0,
             nbinsx=80,
             name=f"Fat-Tail Student-t (df={student_t_df:.0f}) Paths",
-            marker_color=GROWW_CORAL,
+            marker_color=QP_CORAL,
             opacity=0.48,
         )
     )
@@ -1777,7 +1777,7 @@ def _render_risk_tab(
         x=-mc_gauss.cvar_99 * 100.0,
         line_width=2,
         line_dash="dash",
-        line_color=GROWW_SKY,
+        line_color=QP_SKY,
         annotation_text=f"Gauss 99% CVaR: -{mc_gauss.cvar_99:.2%}",
         annotation_position="top right",
         annotation_bgcolor=get_active_palette().hover_bg,
@@ -1786,13 +1786,13 @@ def _render_risk_tab(
         x=-mc_t.cvar_99 * 100.0,
         line_width=2,
         line_dash="solid",
-        line_color=GROWW_CORAL,
+        line_color=QP_CORAL,
         annotation_text=f"Student-t 99% CVaR: -{mc_t.cvar_99:.2%}",
         annotation_position="top left",
         annotation_yshift=-26,
         annotation_bgcolor=get_active_palette().hover_bg,
     )
-    apply_groww_plotly_theme(
+    apply_quantpulse_plotly_theme(
         hist_fig,
         title=f"Simulated {horizon_days}-Day Portfolio P&L Distribution — Gaussian vs. Fat-Tail Student-t",
         xaxis_title=f"{horizon_days}-Day Return (%)",
@@ -1849,9 +1849,9 @@ def _render_risk_tab(
             y="Cumulative Return (%)",
             color="Series",
             barmode="group",
-            color_discrete_sequence=[GROWW_MINT, GROWW_AMBER],
+            color_discrete_sequence=[QP_MINT, QP_AMBER],
         )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             stress_fig,
             title="Crisis Drawdown Comparison — Selected Portfolio vs. Nifty 50 (%)",
             xaxis_title="Historical Stress Event",
@@ -1871,11 +1871,11 @@ def _render_risk_tab(
                     y=r_beta.values,
                     mode="lines",
                     name="126-Day Rolling Beta",
-                    line={"color": GROWW_SKY, "width": 2.2},
+                    line={"color": QP_SKY, "width": 2.2},
                 )
             )
             beta_fig.add_hline(y=1.0, line_dash="dash", line_color="#64748B")
-            apply_groww_plotly_theme(
+            apply_quantpulse_plotly_theme(
                 beta_fig,
                 title="126-Day Rolling Beta vs. Nifty 50",
                 xaxis_title="Date",
@@ -1893,7 +1893,7 @@ def _render_risk_tab(
                 y=r_vol.values * 100.0,
                 mode="lines",
                 name="Portfolio 63D Vol",
-                line={"color": GROWW_PURPLE, "width": 2.2},
+                line={"color": QP_PURPLE, "width": 2.2},
             )
         )
         if bench_ret is not None:
@@ -1904,10 +1904,10 @@ def _render_risk_tab(
                     y=b_vol.values * 100.0,
                     mode="lines",
                     name="Nifty 50 63D Vol",
-                    line={"color": GROWW_AMBER, "dash": "dash", "width": 1.8},
+                    line={"color": QP_AMBER, "dash": "dash", "width": 1.8},
                 )
             )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             vol_fig,
             title="63-Day Rolling Annualized Volatility (%)",
             xaxis_title="Date",
@@ -1926,7 +1926,7 @@ def _render_risk_tab(
         zmin=-1.0,
         zmax=1.0,
     )
-    apply_groww_plotly_theme(
+    apply_quantpulse_plotly_theme(
         corr_fig,
         title="NSE Universe Pairwise Daily Return Correlation Matrix",
         height=520,
@@ -1940,7 +1940,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
         title="Stochastic Stock & 7-Year Historical Trend Lab",
         body=(
             "Screen every NSE stock by its mathematical DNA — fractal trend memory (Hurst H), GARCH(1,1) volatility clustering, "
-            "Kalman-filtered real trend speed, Ornstein-Uhlenbeck mean-reversion half-life, and EM crash-regime probability — then pick any stock below for a Groww-style deep dive."
+            "Kalman-filtered real trend speed, Ornstein-Uhlenbeck mean-reversion half-life, and EM crash-regime probability — then pick any stock below for a deep-dive analysis."
         ),
         tone="mint",
     )
@@ -2083,7 +2083,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
             y=prof.kalman.filtered_price.values,
             mode="lines",
             name="Kalman Denoised Trend",
-            line={"color": GROWW_MINT, "width": 2.6},
+            line={"color": QP_MINT, "width": 2.6},
         )
     )
     price_fig.add_trace(
@@ -2092,7 +2092,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
             y=sma50_series.values,
             mode="lines",
             name="50-Day SMA",
-            line={"color": GROWW_INDIGO, "width": 1.4, "dash": "dot"},
+            line={"color": QP_INDIGO, "width": 1.4, "dash": "dot"},
         )
     )
     price_fig.add_trace(
@@ -2101,7 +2101,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
             y=sma200_series.values,
             mode="lines",
             name="200-Day SMA",
-            line={"color": GROWW_AMBER, "width": 1.6, "dash": "dash"},
+            line={"color": QP_AMBER, "width": 1.6, "dash": "dash"},
         )
     )
     stress_mask = prof.regimes.stress_probability >= 0.65
@@ -2116,7 +2116,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
             price_fig.add_vrect(
                 x0=pd.Timestamp(band_start).strftime("%Y-%m-%d"),
                 x1=pd.Timestamp(dt).strftime("%Y-%m-%d"),
-                fillcolor=GROWW_CORAL,
+                fillcolor=QP_CORAL,
                 opacity=0.14,
                 line_width=0,
             )
@@ -2124,12 +2124,12 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
         price_fig.add_vrect(
             x0=pd.Timestamp(band_start).strftime("%Y-%m-%d"),
             x1=pd.Timestamp(stress_mask.index[-1]).strftime("%Y-%m-%d"),
-            fillcolor=GROWW_CORAL,
+            fillcolor=QP_CORAL,
             opacity=0.14,
             line_width=0,
         )
 
-    apply_groww_plotly_theme(
+    apply_quantpulse_plotly_theme(
         price_fig,
         title=f"{selected_ticker.replace('.NS', '')} — 7Y Price, Kalman Trend & Stress Regimes",
         xaxis_title="Date",
@@ -2150,16 +2150,16 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
                 fill="tozeroy",
                 fillcolor="rgba(167, 139, 250, 0.14)",
                 name="GARCH(1,1) Vol (%)",
-                line={"color": GROWW_PURPLE, "width": 2.0},
+                line={"color": QP_PURPLE, "width": 2.0},
             )
         )
         garch_fig.add_hline(
             y=prof.garch.long_run_volatility * 100.0,
             line_dash="dash",
-            line_color=GROWW_AMBER,
+            line_color=QP_AMBER,
             annotation_text=f"Long-Run Equilibrium: {prof.garch.long_run_volatility:.1%}",
         )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             garch_fig,
             title=f"GARCH(1,1) Volatility (α={prof.garch.alpha:.2f}, β={prof.garch.beta:.2f})",
             xaxis_title="Date",
@@ -2177,16 +2177,16 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
                 y=prof.garch.forecast_volatility.values * 100.0,
                 mode="lines+markers",
                 name="21-Day GARCH Forecast (%)",
-                line={"color": GROWW_MINT, "width": 2.5},
+                line={"color": QP_MINT, "width": 2.5},
             )
         )
         fcast_fig.add_hline(
             y=prof.garch.long_run_volatility * 100.0,
             line_dash="dash",
-            line_color=GROWW_AMBER,
+            line_color=QP_AMBER,
             annotation_text="Mean-Reversion Target",
         )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             fcast_fig,
             title="21-Day GARCH Volatility Forecast (%)",
             xaxis_title="Trading Days Ahead",
@@ -2206,11 +2206,11 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
                 fill="tozeroy",
                 fillcolor="rgba(0, 208, 156, 0.12)",
                 name="Kalman Instantaneous Drift (%)",
-                line={"color": GROWW_MINT, "width": 2.0},
+                line={"color": QP_MINT, "width": 2.0},
             )
         )
         drift_fig.add_hline(y=0.0, line_dash="dash", line_color="#64748B")
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             drift_fig,
             title="Kalman Time-Varying Annual Drift (%)",
             xaxis_title="Date",
@@ -2231,7 +2231,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
                 y=log_rs,
                 mode="markers",
                 name="Empirical log(R/S)",
-                marker={"size": 9, "color": GROWW_SKY},
+                marker={"size": 9, "color": QP_SKY},
             )
         )
         hurst_fig.add_trace(
@@ -2240,7 +2240,7 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
                 y=fit_line,
                 mode="lines",
                 name=f"Fitted Slope H = {prof.hurst.hurst_exponent:.3f} (R²={prof.hurst.r_squared:.3f})",
-                line={"color": GROWW_MINT, "width": 2.5},
+                line={"color": QP_MINT, "width": 2.5},
             )
         )
         hurst_fig.add_trace(
@@ -2249,10 +2249,10 @@ def _render_stochastic_trend_tab(stock_prices: pd.DataFrame) -> None:
                 y=rw_line,
                 mode="lines",
                 name="Random Walk (H = 0.50)",
-                line={"color": GROWW_AMBER, "dash": "dash"},
+                line={"color": QP_AMBER, "dash": "dash"},
             )
         )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             hurst_fig,
             title=f"Rescaled Range (R/S) | VR(5D)={prof.hurst.variance_ratio_5d:.2f}",
             xaxis_title="log(Lag Window)",
@@ -2340,7 +2340,7 @@ def _render_factor_ic_tab(
             color_continuous_scale=[[0.0, "#EB5B3C"], [0.5, "#3A424E"], [1.0, "#00D09C"]],
             color_continuous_midpoint=0.0,
         )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             ic_bar,
             title=f"Factor Consistency (ICIR — {fwd_horizon}D Horizon)",
             xaxis_title="Factor Signal",
@@ -2356,7 +2356,7 @@ def _render_factor_ic_tab(
             for col in cum_ic.columns:
                 c_line: dict[str, object] = {"width": 3.0 if col == "composite" else 1.8}
                 if col == "composite":
-                    c_line["color"] = GROWW_MINT
+                    c_line["color"] = QP_MINT
                 cum_fig.add_trace(
                     go.Scatter(
                         x=cum_ic.index,
@@ -2366,7 +2366,7 @@ def _render_factor_ic_tab(
                         line=c_line,
                     )
                 )
-            apply_groww_plotly_theme(
+            apply_quantpulse_plotly_theme(
                 cum_fig,
                 title=f"Cumulative Rank IC Trajectory ({fwd_horizon}D Forward Returns)",
                 xaxis_title="Signal Date",
@@ -2517,9 +2517,9 @@ def _render_attribution_and_blotter_tab(
         y="Contribution (%)",
         color="Attribution",
         barmode="relative",
-        color_discrete_sequence=[GROWW_INDIGO, GROWW_MINT, GROWW_AMBER],
+        color_discrete_sequence=[QP_INDIGO, QP_MINT, QP_AMBER],
     )
-    apply_groww_plotly_theme(
+    apply_quantpulse_plotly_theme(
         bhb_fig,
         title="Brinson Sector Attribution Breakdown (%)",
         xaxis_title="NSE Sector",
@@ -2549,7 +2549,7 @@ def _render_attribution_and_blotter_tab(
 
     st.divider()
     render_section_header(
-        f"Groww-Style ₹ Capital Allocator & NSE Order Blotter ({chosen_model})",
+        f"Interactive ₹ Capital Allocator & NSE Order Blotter ({chosen_model})",
         "Converts abstract portfolio weights into exact integer NSE share quantities, residual cash buffer, and statutory Indian brokerage/STT/stamp duty in ₹.",
     )
     latest_prices = stock_prices.ffill().iloc[-1]
@@ -2837,13 +2837,13 @@ def _render_pairs_and_options_tab(
                     y=pair_bt.zscore_series.values,
                     mode="lines",
                     name="Kalman Spread Z-Score",
-                    line={"color": GROWW_SKY, "width": 1.8},
+                    line={"color": QP_SKY, "width": 1.8},
                 )
             )
-            z_fig.add_hline(y=float(entry_z), line_dash="dash", line_color=GROWW_CORAL)
-            z_fig.add_hline(y=-float(entry_z), line_dash="dash", line_color=GROWW_MINT)
+            z_fig.add_hline(y=float(entry_z), line_dash="dash", line_color=QP_CORAL)
+            z_fig.add_hline(y=-float(entry_z), line_dash="dash", line_color=QP_MINT)
             z_fig.add_hline(y=0.0, line_dash="dot", line_color="#64748B")
-            apply_groww_plotly_theme(
+            apply_quantpulse_plotly_theme(
                 z_fig,
                 title=f"Spread Z-Score — {chosen_pair.ticker_y.replace('.NS', '')} vs {chosen_pair.ticker_x.replace('.NS', '')}",
                 xaxis_title="Date",
@@ -2860,10 +2860,10 @@ def _render_pairs_and_options_tab(
                     y=pair_bt.equity_curve.values * 100.0,
                     mode="lines",
                     name="Kalman Pairs Equity (₹100)",
-                    line={"color": GROWW_MINT, "width": 2.4},
+                    line={"color": QP_MINT, "width": 2.4},
                 )
             )
-            apply_groww_plotly_theme(
+            apply_quantpulse_plotly_theme(
                 peq_fig,
                 title="Market-Neutral Pairs Wealth Curve (Net)",
                 xaxis_title="Date",
@@ -2922,7 +2922,7 @@ def _render_pairs_and_options_tab(
             y=hedge_res.unhedged_equity.values * 100.0,
             mode="lines",
             name="Unhedged Equity",
-            line={"color": GROWW_AMBER, "width": 2.0, "dash": "dash"},
+            line={"color": QP_AMBER, "width": 2.0, "dash": "dash"},
         )
     )
     hedge_fig.add_trace(
@@ -2931,7 +2931,7 @@ def _render_pairs_and_options_tab(
             y=hedge_res.protective_put_equity.values * 100.0,
             mode="lines",
             name=f"Rolling {put_otm * 100.0:.0f}% OTM Protective Put",
-            line={"color": GROWW_INDIGO, "width": 2.3},
+            line={"color": QP_INDIGO, "width": 2.3},
         )
     )
     hedge_fig.add_trace(
@@ -2940,10 +2940,10 @@ def _render_pairs_and_options_tab(
             y=hedge_res.zero_cost_collar_equity.values * 100.0,
             mode="lines",
             name="Zero-Cost Collar Overlay",
-            line={"color": GROWW_MINT, "width": 2.6},
+            line={"color": QP_MINT, "width": 2.6},
         )
     )
-    apply_groww_plotly_theme(
+    apply_quantpulse_plotly_theme(
         hedge_fig,
         title="Options Tail-Hedge Overlay — Unhedged vs. Protective Put vs. Zero-Cost Collar",
         xaxis_title="Date",
@@ -3050,7 +3050,7 @@ def _render_style_and_kelly_tab(
                     )
                 )
             rb_fig.add_hline(y=0.0, line_dash="dot", line_color="#64748B")
-            apply_groww_plotly_theme(
+            apply_quantpulse_plotly_theme(
                 rb_fig,
                 title="Rolling 126-Day Multi-Factor Style Betas (Style Drift Monitor)",
                 xaxis_title="Date",
@@ -3120,10 +3120,10 @@ def _render_style_and_kelly_tab(
                 x=kw.values * 100.0,
                 y=[t.replace(".NS", "") for t in kw.index],
                 orientation="h",
-                marker_color=GROWW_MINT,
+                marker_color=QP_MINT,
             )
         )
-        apply_groww_plotly_theme(
+        apply_quantpulse_plotly_theme(
             k_fig,
             title=f"Fractional Kelly ({kelly_frac:.2f}x) Weights (%)",
             xaxis_title="Weight (%)",
@@ -3231,15 +3231,10 @@ def main() -> None:
         initial_sidebar_state="expanded",
     )
 
+    inject_quantpulse_styles()
+
     with st.sidebar:
         render_sidebar_header()
-        theme_choice = st.radio(
-            "Appearance Theme",
-            options=["dark", "light"],
-            format_func=lambda m: "Groww Dark Pro" if m == "dark" else "Groww Classic Light",
-            horizontal=True,
-            key="ui_theme_mode",
-        )
 
         preset_universes: dict[str, list[str]] = {
             "Nifty Top 20 (Recommended)": list(DEFAULT_NSE_UNIVERSE[:20]),
@@ -3342,8 +3337,6 @@ def main() -> None:
             tx_bps=preview_buy_bps,
         )
         refresh_clicked = st.button("Refresh Live NSE Data", width="stretch")
-
-    inject_groww_styles(mode=theme_choice)
 
     if len(selected_tickers) < 5:
         st.error("Select at least 5 NSE tickers to run multi-factor backtests and optimization.")

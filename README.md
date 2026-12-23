@@ -39,8 +39,8 @@ project-5-quant-portfolio-engine/
 ├── api/
 │   └── main.py                 # Production FastAPI REST API with OpenAPI/Swagger schemas
 ├── app/
-│   ├── streamlit_app.py        # Interactive 12-tab Groww-inspired Plotly & Streamlit dashboard
-│   └── ui_theme.py             # Groww dark fintech CSS design system, KPI cards & Plotly theme
+│   ├── streamlit_app.py        # Interactive 5-workspace Plotly & Streamlit dashboard
+│   └── ui_theme.py             # Dark fintech CSS design system, KPI cards & Plotly theme
 ├── data/
 │   ├── nse_snapshot.parquet    # Pre-seeded 7Y multi-asset NSE snapshot for instant cloud cold start
 │   └── nse_fundamentals_snapshot.parquet
